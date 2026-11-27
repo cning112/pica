@@ -18,8 +18,9 @@ originals.
 * **Colour management.** Embedded ICC profiles (e.g. Display P3) are converted to sRGB
   with `qcms`; adjustments run in linear light.
 * **Non-destructive edits.** Exposure, contrast and rotation are stored in a sibling
-  `photo.jpg.sidecar.json`. Writes are debounced (300 ms), fsynced and atomically renamed.
-  Your JPEG is never modified.
+  `photo.jpg.sidecar.json`. Edits are bound to the image they were made on, so rapid
+  stepping cannot cross-write sidecars. Writes are debounced (300 ms), fsynced and
+  atomically renamed. Your JPEG is never modified.
 * **Bounded memory.** Decoded frames: 512 MB LRU. GPU textures: 5 / 256 MB. A 120 MP guard
   protects against absurd decodes.
 

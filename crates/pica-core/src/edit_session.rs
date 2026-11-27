@@ -1,0 +1,286 @@
+//! Binds a non-destructive edit stack to the image it belongs to.
+//!
+//! The bug this module exists to prevent: the gallery cursor can move before a
+//! debounced save fires. If "current image" is read at save time, the edit is
+//! written into the *next* image's sidecar. Here the target path is captured
+//! when the image is opened and never inferred from UI state again.
+//!
+//! It also hides the debounce, the flush-on-switch rule and the async
+//! read-after-write window behind one interface, so the app only has to say
+//! "open this image" / "the user edited" / "time passed".
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::sidecar::{self, EditStack, SidecarWriter};
+
+/// One image's editable state plus the machinery that persists it.
+pub struct EditSession {
+    writer: SidecarWriter,
+    image: Option<PathBuf>,
+    stack: EditStack,
+    dirty: bool,
+    last_change: Option<Instant>,
+    debounce: Duration,
+}
+
+impl EditSession {
+    /// Spawns the sidecar writer. `debounce` is how long edits settle before an
+    /// automatic save; callers may still force a flush at any time.
+    pub fn new(debounce: Duration) -> Self {
+        Self {
+            writer: SidecarWriter::spawn(),
+            image: None,
+            stack: EditStack::default(),
+            dirty: false,
+            last_change: None,
+            debounce,
+        }
+    }
+
+    pub fn image(&self) -> Option<&Path> {
+        self.image.as_deref()
+    }
+
+    pub fn stack(&self) -> &EditStack {
+        &self.stack
+    }
+
+    /// Mutable access for UI controls. The caller must call [`Self::mark_edited`]
+    /// after making a change, otherwise it will not be persisted.
+    pub fn stack_mut(&mut self) -> &mut EditStack {
+        &mut self.stack
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn debounce(&self) -> Duration {
+        self.debounce
+    }
+
+    /// Records an edit and starts the debounce window.
+    pub fn mark_edited(&mut self) {
+        self.mark_edited_at(Instant::now());
+    }
+
+    /// Clock-injectable form of [`Self::mark_edited`], for tests.
+    pub fn mark_edited_at(&mut self, now: Instant) {
+        self.stack.normalize();
+        self.dirty = true;
+        self.last_change = Some(now);
+    }
+
+    /// When the pending edit becomes due, if any.
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.dirty {
+            self.last_change.map(|at| at + self.debounce)
+        } else {
+            None
+        }
+    }
+
+    /// Writes the edit stack if it is dirty and either `force` is set or the
+    /// debounce has elapsed. Returns whether a write was queued.
+    ///
+    /// The write always targets [`Self::image`], which is why moving the gallery
+    /// cursor first cannot misroute the edit.
+    pub fn flush_due(&mut self, now: Instant, force: bool) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        if !force {
+            if let Some(last_change) = self.last_change {
+                if now < last_change + self.debounce {
+                    return false;
+                }
+            }
+        }
+
+        let Some(path) = self.image.clone() else {
+            self.dirty = false;
+            self.last_change = None;
+            return false;
+        };
+
+        let mut stack = self.stack.clone();
+        stack.normalize();
+        stack.touch();
+        self.writer.write(path, stack);
+        self.dirty = false;
+        self.last_change = None;
+        true
+    }
+
+    /// Forces a save now (navigation, focus loss, quit).
+    pub fn flush_now(&mut self) -> bool {
+        self.flush_due(Instant::now(), true)
+    }
+
+    /// Flushes the current image, then loads `image`'s stack.
+    ///
+    /// The flush happens before the path changes, so this method is safe even
+    /// when the caller has already advanced the gallery cursor. A queued write
+    /// for the same image is preferred over disk, preventing a stale read when
+    /// switching back during the write window.
+    ///
+    /// Returns a human-readable warning if the sidecar exists but is unreadable;
+    /// the session then falls back to defaults (matching previous behaviour).
+    pub fn open(&mut self, image: Option<PathBuf>) -> Option<String> {
+        self.flush_due(Instant::now(), true);
+
+        self.image = image;
+        self.stack = EditStack::default();
+        self.dirty = false;
+        self.last_change = None;
+
+        let path = self.image.as_ref()?;
+
+        if let Some(pending) = self.writer.pending_for(path) {
+            self.stack = pending;
+            return None;
+        }
+
+        match sidecar::load(path) {
+            Ok(Some(mut stack)) => {
+                stack.normalize();
+                self.stack = stack;
+                None
+            }
+            Ok(None) => None,
+            Err(error) => Some(format!(
+                "Sidecar for {} is unreadable: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    /// Flushes and joins the writer thread. Safe to call more than once.
+    pub fn shutdown(&mut self) {
+        self.flush_now();
+        self.writer.shutdown();
+    }
+}
+
+impl Drop for EditSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidecar::{save_atomic, sidecar_path};
+    use std::fs;
+
+    fn image(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, b"not really a jpeg").unwrap();
+        path
+    }
+
+    #[test]
+    fn edits_are_saved_to_the_image_that_was_edited_not_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = image(dir.path(), "a.jpg");
+        let b = image(dir.path(), "b.jpg");
+
+        // B already has its own sidecar; it must survive untouched.
+        save_atomic(
+            &b,
+            &EditStack {
+                contrast: 1.8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut session = EditSession::new(Duration::from_millis(300));
+        assert!(session.open(Some(a.clone())).is_none());
+        session.stack_mut().exposure_ev = 1.0;
+        session.mark_edited_at(Instant::now());
+
+        // Simulates the old bug order: the gallery cursor has already advanced
+        // to B when the pending save is flushed.
+        assert!(session.open(Some(b.clone())).is_none());
+        assert_eq!(session.image(), Some(b.as_path()));
+        assert!((session.stack().contrast - 1.8).abs() < 1e-6);
+        assert!(!session.is_dirty());
+
+        session.shutdown();
+
+        let a_saved = sidecar::load(&a).unwrap().expect("a sidecar");
+        assert!((a_saved.exposure_ev - 1.0).abs() < 1e-6);
+        let b_saved = sidecar::load(&b).unwrap().expect("b sidecar");
+        assert!(b_saved.exposure_ev.abs() < 1e-6);
+        assert!((b_saved.contrast - 1.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn debounce_holds_until_the_deadline_then_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = image(dir.path(), "a.jpg");
+        let t0 = Instant::now();
+        let mut session = EditSession::new(Duration::from_millis(300));
+        session.open(Some(a.clone()));
+
+        session.stack_mut().contrast = 1.5;
+        session.mark_edited_at(t0);
+        assert_eq!(session.deadline(), Some(t0 + Duration::from_millis(300)));
+        assert!(!session.flush_due(t0 + Duration::from_millis(299), false));
+        assert!(session.is_dirty());
+        assert!(session.flush_due(t0 + Duration::from_millis(300), false));
+        assert!(!session.is_dirty());
+        assert!(!session.flush_due(t0 + Duration::from_millis(400), false));
+
+        session.shutdown();
+        let saved = sidecar::load(&a).unwrap().expect("sidecar");
+        assert!((saved.contrast - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reopening_before_disk_write_sees_the_pending_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = image(dir.path(), "a.jpg");
+        let mut session = EditSession::new(Duration::from_millis(300));
+        session.open(Some(a.clone()));
+        session.stack_mut().exposure_ev = -1.25;
+        session.mark_edited();
+        session.flush_now();
+
+        // No shutdown: the write may still be queued. The session must prefer
+        // its pending value over a possibly stale disk read.
+        session.open(Some(a.clone()));
+        assert!((session.stack().exposure_ev + 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn switching_to_no_image_still_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = image(dir.path(), "a.jpg");
+        let mut session = EditSession::new(Duration::from_millis(300));
+        session.open(Some(a.clone()));
+        session.stack_mut().rotation_quarters = 2;
+        session.mark_edited();
+        assert!(session.open(None).is_none());
+        assert_eq!(session.image(), None);
+        session.shutdown();
+        let saved = sidecar::load(&a).unwrap().expect("sidecar");
+        assert_eq!(saved.rotation_quarters, 2);
+    }
+
+    #[test]
+    fn corrupt_sidecar_warns_and_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = image(dir.path(), "a.jpg");
+        fs::write(sidecar_path(&a), b"{ not json").unwrap();
+
+        let mut session = EditSession::new(Duration::from_millis(300));
+        let warning = session.open(Some(a)).expect("warning expected");
+        assert!(warning.contains("unreadable"));
+        assert!(session.stack().is_identity());
+        assert!(!session.is_dirty());
+    }
+}

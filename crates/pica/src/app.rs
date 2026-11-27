@@ -11,7 +11,7 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use pica_core::cache::ByteLru;
 use pica_core::decode::{DecodeEvent, DecodeLevel, DecodeService, DecodeTask};
 use pica_core::formats::DecodedFrame;
-use pica_core::{sidecar, DecoderRegistry, EditStack, SidecarWriter};
+use pica_core::{DecoderRegistry, EditSession, EditStack};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -78,10 +78,7 @@ pub struct PicaApp {
     display: Option<DisplayState>,
     view: ViewState,
 
-    edits: EditStack,
-    edits_dirty: bool,
-    last_edit_at: Option<Instant>,
-    writer: SidecarWriter,
+    edit_session: EditSession,
 
     cursor: Option<Pos2>,
     modifiers: ModifiersState,
@@ -132,10 +129,7 @@ impl PicaApp {
             textures: TextureCache::with_default_budget(),
             display: None,
             view: ViewState::default(),
-            edits: EditStack::default(),
-            edits_dirty: false,
-            last_edit_at: None,
-            writer: SidecarWriter::spawn(),
+            edit_session: EditSession::new(SIDECAR_DEBOUNCE),
             cursor: None,
             modifiers: ModifiersState::empty(),
             last_click: None,
@@ -214,7 +208,7 @@ impl PicaApp {
 
     fn after_navigation(&mut self) {
         self.update_window_title();
-        self.persist_edits_now();
+        // Opening the new session flushes the previous image first.
         self.load_edits_for_current();
         self.view.reset();
         self.display = None;
@@ -465,48 +459,22 @@ impl PicaApp {
     // Sidecars
     // ------------------------------------------------------------------
 
+    /// Opens the current image's edit session. `EditSession::open` flushes the
+    /// *previous* image first, so this is safe after the gallery cursor moved.
     fn load_edits_for_current(&mut self) {
-        self.edits_dirty = false;
-        self.last_edit_at = None;
-        let Some(path) = self.gallery.current().map(Path::to_path_buf) else {
-            self.edits = EditStack::default();
-            return;
-        };
-        match sidecar::load(&path) {
-            Ok(Some(mut stack)) => {
-                stack.normalize();
-                self.edits = stack;
-            }
-            Ok(None) => self.edits = EditStack::default(),
-            Err(error) => {
-                self.show_error(format!(
-                    "Sidecar for {} is unreadable: {error}",
-                    path.display()
-                ));
-                self.edits = EditStack::default();
-            }
+        let image = self.gallery.current().map(Path::to_path_buf);
+        if let Some(warning) = self.edit_session.open(image) {
+            self.show_error(warning);
         }
     }
 
     fn mark_edited(&mut self) {
-        self.edits.normalize();
-        self.edits_dirty = true;
-        self.last_edit_at = Some(Instant::now());
+        self.edit_session.mark_edited();
         self.request_redraw();
     }
 
     fn persist_edits_now(&mut self) {
-        if !self.edits_dirty {
-            return;
-        }
-        let Some(path) = self.gallery.current().map(Path::to_path_buf) else {
-            return;
-        };
-        let mut stack = self.edits.clone();
-        stack.touch();
-        self.writer.write(path, stack);
-        self.edits_dirty = false;
-        self.last_edit_at = None;
+        self.edit_session.flush_now();
     }
 
     // ------------------------------------------------------------------
@@ -542,7 +510,7 @@ impl PicaApp {
         Some(view::display_dimensions_size(
             display.width,
             display.height,
-            &self.edits,
+            self.edit_session.stack(),
         ))
     }
 
@@ -673,7 +641,7 @@ impl PicaApp {
                 &mut self.textures,
                 self.display,
                 &self.view,
-                &self.edits,
+                self.edit_session.stack(),
                 egui_renderer,
                 &mut encoder,
                 &target_view,
@@ -735,7 +703,7 @@ impl PicaApp {
                 &mut self.textures,
                 self.display,
                 &self.view,
-                &self.edits,
+                self.edit_session.stack(),
                 egui_renderer,
                 &mut encoder,
                 &target_view,
@@ -913,12 +881,15 @@ impl PicaApp {
                             ui.label(RichText::new("Exposure").size(12.0));
                             edited |= ui
                                 .add(
-                                    egui::Slider::new(&mut self.edits.exposure_ev, -4.0..=4.0)
-                                        .fixed_decimals(2),
+                                    egui::Slider::new(
+                                        &mut self.edit_session.stack_mut().exposure_ev,
+                                        -4.0..=4.0,
+                                    )
+                                    .fixed_decimals(2),
                                 )
                                 .changed();
                             if ui.small_button("0").on_hover_text("Reset").clicked() {
-                                self.edits.exposure_ev = 0.0;
+                                self.edit_session.stack_mut().exposure_ev = 0.0;
                                 edited = true;
                             }
                         });
@@ -926,12 +897,15 @@ impl PicaApp {
                             ui.label(RichText::new("Contrast").size(12.0));
                             edited |= ui
                                 .add(
-                                    egui::Slider::new(&mut self.edits.contrast, 0.2..=3.0)
-                                        .fixed_decimals(2),
+                                    egui::Slider::new(
+                                        &mut self.edit_session.stack_mut().contrast,
+                                        0.2..=3.0,
+                                    )
+                                    .fixed_decimals(2),
                                 )
                                 .changed();
                             if ui.small_button("0").on_hover_text("Reset").clicked() {
-                                self.edits.contrast = 1.0;
+                                self.edit_session.stack_mut().contrast = 1.0;
                                 edited = true;
                             }
                         });
@@ -943,7 +917,7 @@ impl PicaApp {
                                 rotated += 1;
                             }
                             if ui.button("Reset all").clicked() {
-                                self.edits = EditStack::default();
+                                *self.edit_session.stack_mut() = EditStack::default();
                                 edited = true;
                             }
                         });
@@ -990,7 +964,8 @@ impl PicaApp {
         }
 
         if rotated != 0 {
-            self.edits.rotation_quarters = (self.edits.rotation_quarters + rotated).rem_euclid(4);
+            let edits = self.edit_session.stack_mut();
+            edits.rotation_quarters = (edits.rotation_quarters + rotated).rem_euclid(4);
             self.view.reset();
             edited = true;
         }
@@ -1052,30 +1027,34 @@ impl PicaApp {
                         }
                     }
                     "0" => {
-                        self.edits = EditStack::default();
+                        *self.edit_session.stack_mut() = EditStack::default();
                         self.mark_edited();
                     }
                     "r" => {
                         let delta = if shift { -1 } else { 1 };
-                        self.edits.rotation_quarters =
-                            (self.edits.rotation_quarters + delta).rem_euclid(4);
+                        let edits = self.edit_session.stack_mut();
+                        edits.rotation_quarters = (edits.rotation_quarters + delta).rem_euclid(4);
                         self.view.reset();
                         self.mark_edited();
                     }
                     "[" => {
-                        self.edits.exposure_ev = (self.edits.exposure_ev - 0.1).clamp(-4.0, 4.0);
+                        let edits = self.edit_session.stack_mut();
+                        edits.exposure_ev = (edits.exposure_ev - 0.1).clamp(-4.0, 4.0);
                         self.mark_edited();
                     }
                     "]" => {
-                        self.edits.exposure_ev = (self.edits.exposure_ev + 0.1).clamp(-4.0, 4.0);
+                        let edits = self.edit_session.stack_mut();
+                        edits.exposure_ev = (edits.exposure_ev + 0.1).clamp(-4.0, 4.0);
                         self.mark_edited();
                     }
                     "," => {
-                        self.edits.contrast = (self.edits.contrast - 0.05).clamp(0.2, 3.0);
+                        let edits = self.edit_session.stack_mut();
+                        edits.contrast = (edits.contrast - 0.05).clamp(0.2, 3.0);
                         self.mark_edited();
                     }
                     "." => {
-                        self.edits.contrast = (self.edits.contrast + 0.05).clamp(0.2, 3.0);
+                        let edits = self.edit_session.stack_mut();
+                        edits.contrast = (edits.contrast + 0.05).clamp(0.2, 3.0);
                         self.mark_edited();
                     }
                     "+" | "=" => {
@@ -1317,15 +1296,13 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             return;
         }
 
-        if self.edits_dirty {
-            if let Some(last) = self.last_edit_at {
-                let deadline = last + SIDECAR_DEBOUNCE;
-                if Instant::now() >= deadline {
-                    self.persist_edits_now();
-                } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                    return;
-                }
+        if let Some(deadline) = self.edit_session.deadline() {
+            let now = Instant::now();
+            if now >= deadline {
+                self.edit_session.flush_due(now, false);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                return;
             }
         }
 
@@ -1344,7 +1321,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.persist_edits_now();
+        self.edit_session.shutdown();
         if let Some(decode) = self.decode.as_mut() {
             decode.shutdown();
         }
@@ -1516,7 +1493,7 @@ fn save_screenshot(
 
 impl Drop for PicaApp {
     fn drop(&mut self) {
-        self.persist_edits_now();
+        self.edit_session.shutdown();
         if let Some(decode) = self.decode.as_mut() {
             decode.shutdown();
         }

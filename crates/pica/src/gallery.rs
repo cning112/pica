@@ -24,9 +24,11 @@ impl Gallery {
     /// Loads a directory, or the directory containing `path`, selecting the
     /// requested file when one is given.
     pub fn load_from(&mut self, path: &Path, registry: &DecoderRegistry) -> Result<()> {
-        // Deliberately no canonicalisation: dropping a symlink should browse the
-        // directory containing the link, not the directory it points into.
-        let path = path.to_path_buf();
+        // Make relative paths absolute without resolving symlinks: a bare
+        // `a.jpg` has an empty parent, and a symlink should be browsed in the
+        // directory containing the link rather than its target.
+        let path = std::path::absolute(path)
+            .with_context(|| format!("could not resolve {}", path.display()))?;
         let (dir, selected) = if path.is_dir() {
             (path, None)
         } else {
@@ -285,6 +287,32 @@ mod tests {
         assert_eq!(gallery.window_ids(2), vec![0, 1, 2, 3]);
         assert!(gallery.neighbours_in_window(0, 2));
         assert!(!gallery.neighbours_in_window(9, 2));
+    }
+
+    #[test]
+    fn bare_filename_opens_the_current_directory() {
+        let registry = DecoderRegistry::new_default();
+        // Create a uniquely named JPEG in the current directory so the path
+        // genuinely has no parent component.
+        let file = tempfile::Builder::new()
+            .prefix("pica-bare-")
+            .suffix(".jpg")
+            .tempfile_in(".")
+            .unwrap();
+        let name = file
+            .path()
+            .file_name()
+            .expect("temp file has a name")
+            .to_os_string();
+
+        let mut gallery = Gallery::empty();
+        gallery
+            .load_from(Path::new(&name), &registry)
+            .expect("bare filenames must resolve against the current directory");
+        assert_eq!(
+            gallery.current().and_then(|path| path.file_name()),
+            Some(name.as_os_str())
+        );
     }
 
     #[cfg(unix)]

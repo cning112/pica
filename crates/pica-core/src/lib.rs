@@ -11,6 +11,7 @@
 pub mod cache;
 pub mod color;
 pub mod decode;
+pub mod edit_session;
 pub mod error;
 pub mod formats;
 pub mod image_buf;
@@ -18,6 +19,7 @@ pub mod metadata;
 pub mod sidecar;
 
 pub use decode::{DecodeEvent, DecodeLevel, DecodePriority, DecodeService, DecodeTask};
+pub use edit_session::EditSession;
 pub use error::{PicaError, Result};
 pub use formats::{DecodedFrame, DecoderRegistry, FormatDecoder, Probe};
 pub use image_buf::ImageBuf;

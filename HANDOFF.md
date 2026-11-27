@@ -29,17 +29,26 @@ What works:
 * fit, cursor-anchored zoom, pan clamping, 1:1 zoom, double-click zoom;
 * exposure, contrast, rotation and crop uniforms in the shader;
 * egui overlay with exposure/contrast/rotation controls and HUD;
-* debounced, atomic `.sidecar.json` persistence;
+* image-bound `EditSession` with debounced, atomic `.sidecar.json` persistence;
 * headless GPU selftest with pixel-exact rotation/crop assertions.
 
 Not built yet: crop drag handles, export baker, SQLite index, filesystem watcher,
 virtual thumbnail grid, thumbnail pack store, HEIC/RAW decoders, Display P3 output.
 `rusqlite`/`notify` are already in `Cargo.toml`, unused.
 
+## Recently fixed (architecture review)
+
+* **Edits could be written to the next image.** `EditSession` now captures the image path
+  when opened and performs its own flush-on-switch; `app.rs` no longer reads
+  `gallery.current()` at save time. Covered by the edit-session tests.
+* **`pica a.jpg` failed.** `Gallery::load_from` now calls `std::path::absolute` before
+  splitting the parent, so a bare relative filename resolves against the current
+  directory while symlinks still stay in their own directory.
+
 ## Commands
 
 ```bash
-cargo test --workspace                 # 63 tests, no GPU required
+cargo test --workspace                 # 69 tests, no GPU required
 cargo clippy --workspace --all-targets # clean
 cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica.png
 RUST_LOG=info cargo run -p pica -- samples/gradient.jpg
@@ -66,8 +75,9 @@ If `~/.cargo` is not writable (sandboxed agent), build with
    before scaling (see `decode_file`).
 3. **Memory budgets.** CPU cache is byte-weighted; GPU cache is entry+byte weighted.
    The current image is protected from texture eviction. Do not add an unbounded cache.
-4. **Atomic sidecars.** temp → `sync_all` → `rename`; debounce 300 ms; fsync happens on
-   the writer thread, never the render thread.
+4. **Image-bound edit sessions.** `EditSession` owns the edit's target path, the 300 ms
+   debounce and flush-on-switch. Never persist by reading `gallery.current()` at save
+   time. Sidecar protocol: temp → `sync_all` → `rename`; fsync on the writer thread.
 5. **Colour path.** sRGB textures → linear math → explicit encode for the linear
    swapchain. If you change the surface format, update `ImageRenderer::encode_output`.
 6. **Clean-room.** No reverse-engineered Picasa assets, binaries or formats.
@@ -118,6 +128,9 @@ without touching the app.
 
 ## Other valuable follow-ups
 
+* **Presenter for "show the current image"** (review candidate 2): move the ±2 prefetch,
+  frame/texture cache policy and display-level selection behind one interface. Do this
+  after the edit session; it is the next largest untested seam.
 * Crop drag handles (the shader and sidecar already support normalized crop).
 * Export baker: render the edit stack on the GPU into an offscreen texture and encode
   PNG/JPEG; keep originals untouched.

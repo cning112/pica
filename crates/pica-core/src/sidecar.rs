@@ -7,11 +7,13 @@
 //! No original pixels are ever modified here; export is a separate, explicit
 //! operation.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -231,24 +233,43 @@ fn sync_parent_dir(path: &Path) {
 struct WriteJob {
     image: PathBuf,
     stack: EditStack,
+    token: u64,
 }
 
 /// Serializes sidecar writes on one background thread, keeping `fsync` off the
-/// render thread. Debouncing lives in the UI; this only guarantees ordering and
-/// crash safety.
+/// render thread.
+///
+/// `EditSession` owns debouncing; this only guarantees ordering and crash
+/// safety. It also keeps an in-memory overlay of queued writes so reopening an
+/// image before its write reaches disk cannot read a stale sidecar.
 pub struct SidecarWriter {
     tx: Option<Sender<WriteJob>>,
     handle: Option<JoinHandle<()>>,
+    /// Latest queued/in-flight stack per image, removed once durable.
+    pending: Arc<Mutex<HashMap<PathBuf, (u64, EditStack)>>>,
+    next_token: AtomicU64,
 }
 
 impl SidecarWriter {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<WriteJob>();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let worker_pending = Arc::clone(&pending);
         let handle = thread::Builder::new()
             .name("pica-sidecar-writer".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    if let Err(error) = save_atomic(&job.image, &job.stack) {
+                    let result = save_atomic(&job.image, &job.stack);
+                    if let Ok(mut pending) = worker_pending.lock() {
+                        // Only clear if no newer write has replaced this one.
+                        if pending
+                            .get(&job.image)
+                            .is_some_and(|(token, _)| *token == job.token)
+                        {
+                            pending.remove(&job.image);
+                        }
+                    }
+                    if let Err(error) = result {
                         tracing::warn!(%error, path = %job.image.display(), "sidecar write failed");
                     }
                 }
@@ -257,21 +278,52 @@ impl SidecarWriter {
         Self {
             tx: Some(tx),
             handle: Some(handle),
+            pending,
+            next_token: AtomicU64::new(1),
         }
     }
 
+    /// Queues an atomic write. Returns immediately; the latest value is also
+    /// available through [`Self::pending_for`] until it is durable.
     pub fn write(&self, image: impl Into<PathBuf>, stack: EditStack) {
-        if let Some(tx) = &self.tx {
-            if tx
-                .send(WriteJob {
-                    image: image.into(),
-                    stack,
-                })
-                .is_err()
-            {
-                tracing::warn!("sidecar writer thread is gone");
+        let image = image.into();
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(image.clone(), (token, stack.clone()));
+        }
+
+        let sent = if let Some(tx) = &self.tx {
+            tx.send(WriteJob {
+                image: image.clone(),
+                stack,
+                token,
+            })
+            .is_ok()
+        } else {
+            false
+        };
+
+        if !sent {
+            tracing::warn!("sidecar writer thread is gone");
+            if let Ok(mut pending) = self.pending.lock() {
+                if pending
+                    .get(&image)
+                    .is_some_and(|(pending_token, _)| *pending_token == token)
+                {
+                    pending.remove(&image);
+                }
             }
         }
+    }
+
+    /// Returns the most recent stack queued for `image`, even if its write has
+    /// not reached disk yet. This is what makes switch-back immediate and
+    /// correct during the debounce/write window.
+    pub fn pending_for(&self, image: &Path) -> Option<EditStack> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|pending| pending.get(image).map(|(_, stack)| stack.clone()))
     }
 
     /// Stops accepting work and waits for queued writes to finish.
@@ -279,6 +331,9 @@ impl SidecarWriter {
         self.tx.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
         }
     }
 }

@@ -57,6 +57,7 @@ crates/
     src/cache.rs             byte-budgeted LRU
     src/decode.rs            priority queue, worker pool, cancellation tokens
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
+    src/edit_session.rs      binds edits to their image; debounce + flush policy
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
@@ -83,9 +84,9 @@ flowchart LR
     W -->|DecodedFrame| C[CPU LRU<br/>512 MB]
     C -->|upload Rgba8UnormSrgb| T[GPU texture LRU<br/>5 / 256 MB]
     T -->|textureSample| S[WGSL linear pipeline]
-    E[EditStack] -->|uniforms| S
+    E[EditSession<br/>path + edits + debounce] -->|uniforms| S
     S -->|clear + draw| O[Swapchain<br/>Bgra8Unorm + explicit sRGB]
-    E -->|300 ms debounce| SW[Sidecar writer thread]
+    E -->|300 ms debounce / flush on switch| SW[Sidecar writer thread]
     SW -->|tmp → fsync → rename| FS
 ```
 
@@ -178,11 +179,18 @@ surface today.
 }
 ```
 
-* UI changes mark the stack dirty; a 300 ms debounce schedules a write.
+* An `EditSession` is bound to one image path when it is opened. The edit stack can no
+  longer be routed by reading a gallery cursor later: moving to the next image flushes
+  the *previous* session's path first. This is the structural fix for edits being saved
+  into the next image's sidecar.
+* The session owns the 300 ms debounce, the flush-on-switch rule and shutdown. UI code
+  only reports "edited"; it does not decide where or when to write.
 * Write protocol: unique hidden temp file → `write_all` → `flush` → `sync_all` →
   `rename(target)` → best-effort parent-directory fsync. Temp files are removed on error.
 * Writes run on one dedicated thread (`SidecarWriter`), keeping `fsync` off the render
   thread. Navigation, focus loss and quit flush immediately.
+* `SidecarWriter` keeps an in-memory overlay of queued writes. Reopening an image before
+  its `fsync` completes reads the queued stack, not a stale sidecar.
 * Originals are never modified. Unknown JSON fields are ignored by serde; values are
   clamped on load and before every save.
 
@@ -246,10 +254,11 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 63 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace` — 69 tests: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
-  view maths, egui sizing behaviour, gallery sorting.
+  view maths, egui sizing behaviour, gallery sorting, bare-filename resolution, and
+  edit-session isolation/debounce.
 * `pica --selftest photo.jpg` — creates a Metal/Vulkan/DX12 device, decodes, renders
   through the real shader, and asserts:
   * output is not black;
