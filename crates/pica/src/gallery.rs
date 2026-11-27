@@ -24,7 +24,9 @@ impl Gallery {
     /// Loads a directory, or the directory containing `path`, selecting the
     /// requested file when one is given.
     pub fn load_from(&mut self, path: &Path, registry: &DecoderRegistry) -> Result<()> {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // Deliberately no canonicalisation: dropping a symlink should browse the
+        // directory containing the link, not the directory it points into.
+        let path = path.to_path_buf();
         let (dir, selected) = if path.is_dir() {
             (path, None)
         } else {
@@ -283,6 +285,22 @@ mod tests {
         assert_eq!(gallery.window_ids(2), vec![0, 1, 2, 3]);
         assert!(gallery.neighbours_in_window(0, 2));
         assert!(!gallery.neighbours_in_window(9, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selecting_a_symlinked_file_keeps_its_own_directory() {
+        let real = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("a.jpg"), b"x").unwrap();
+        let link = links.path().join("link.jpg");
+        std::os::unix::fs::symlink(real.path().join("a.jpg"), &link).unwrap();
+
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        gallery.load_from(&link, &registry).unwrap();
+        assert_eq!(gallery.len(), 1);
+        assert_eq!(gallery.current().unwrap(), link);
     }
 
     #[test]

@@ -39,7 +39,7 @@ virtual thumbnail grid, thumbnail pack store, HEIC/RAW decoders, Display P3 outp
 ## Commands
 
 ```bash
-cargo test --workspace                 # 62 tests, no GPU required
+cargo test --workspace                 # 63 tests, no GPU required
 cargo clippy --workspace --all-targets # clean
 cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica.png
 RUST_LOG=info cargo run -p pica -- samples/gradient.jpg
