@@ -1,0 +1,1524 @@
+//! The winit/wgpu application: window lifecycle, input, decode orchestration,
+//! GPU uploads and the egui overlay.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use egui::{Align2, Color32, Id, Layout, Margin, Pos2, Rect, RichText, Vec2};
+use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
+use pica_core::cache::ByteLru;
+use pica_core::decode::{DecodeEvent, DecodeLevel, DecodeService, DecodeTask};
+use pica_core::formats::DecodedFrame;
+use pica_core::{sidecar, DecoderRegistry, EditStack, SidecarWriter};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+
+use crate::gallery::Gallery;
+use crate::gpu::{Gpu, ImageRenderer, TextureCache};
+use crate::view::{self, ViewState};
+
+/// How many neighbours on each side stay decoded/uploaded.
+const WINDOW_RADIUS: usize = 2;
+/// Preview decode size for neighbours (physical pixels on the long edge).
+const PREVIEW_DIM: u32 = 320;
+/// Slider changes settle for this long before touching the disk.
+const SIDECAR_DEBOUNCE: Duration = Duration::from_millis(300);
+const STATUS_TTL: Duration = Duration::from_secs(6);
+
+const ACCENT: Color32 = Color32::from_rgb(242, 185, 92);
+const MUTED: Color32 = Color32::from_rgb(150, 150, 160);
+const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 18, 235);
+
+#[derive(Debug, Clone, Copy)]
+pub enum UserEvent {
+    DecodeReady,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FrameKey {
+    file_id: u64,
+    level: DecodeLevel,
+}
+
+#[derive(Clone, Copy)]
+struct DisplayState {
+    file_id: u64,
+    width: u32,
+    height: u32,
+    level: DecodeLevel,
+}
+
+struct Status {
+    text: String,
+    created: Instant,
+    error: bool,
+}
+
+pub struct PicaApp {
+    proxy: EventLoopProxy<UserEvent>,
+    window: Option<Arc<Window>>,
+    gpu: Option<Gpu>,
+    renderer: Option<ImageRenderer>,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    egui_renderer: Option<EguiRenderer>,
+
+    registry: Arc<DecoderRegistry>,
+    decode: Option<DecodeService>,
+    gallery: Gallery,
+
+    frames: ByteLru<FrameKey>,
+    textures: TextureCache,
+    display: Option<DisplayState>,
+    view: ViewState,
+
+    edits: EditStack,
+    edits_dirty: bool,
+    last_edit_at: Option<Instant>,
+    writer: SidecarWriter,
+
+    cursor: Option<Pos2>,
+    modifiers: ModifiersState,
+    last_click: Option<(Instant, Pos2)>,
+    status: Option<Status>,
+    last_decode_ms: Option<f32>,
+    quit: bool,
+    fullscreen: bool,
+    smoke_deadline: Option<Instant>,
+    reported_first_frame: bool,
+    started: Instant,
+    screenshot_path: Option<PathBuf>,
+    screenshot_taken: bool,
+    frames_rendered: u32,
+    retry_render_at: Option<Instant>,
+}
+
+impl PicaApp {
+    pub fn new(proxy: EventLoopProxy<UserEvent>, initial_path: Option<PathBuf>) -> Self {
+        let egui_ctx = egui::Context::default();
+        configure_egui(&egui_ctx);
+
+        let registry = Arc::new(DecoderRegistry::new_default());
+        let mut gallery = Gallery::empty();
+        let mut status = None;
+        if let Some(path) = &initial_path {
+            if let Err(error) = gallery.load_from(path, &registry) {
+                status = Some(Status {
+                    text: format!("Could not open {}: {error:#}", path.display()),
+                    created: Instant::now(),
+                    error: true,
+                });
+            }
+        }
+
+        Self {
+            proxy,
+            window: None,
+            gpu: None,
+            renderer: None,
+            egui_ctx,
+            egui_state: None,
+            egui_renderer: None,
+            registry,
+            decode: None,
+            gallery,
+            frames: ByteLru::with_default_budget(),
+            textures: TextureCache::with_default_budget(),
+            display: None,
+            view: ViewState::default(),
+            edits: EditStack::default(),
+            edits_dirty: false,
+            last_edit_at: None,
+            writer: SidecarWriter::spawn(),
+            cursor: None,
+            modifiers: ModifiersState::empty(),
+            last_click: None,
+            status,
+            last_decode_ms: None,
+            quit: false,
+            fullscreen: false,
+            smoke_deadline: std::env::var("PICA_SMOKE_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|ms| Instant::now() + Duration::from_millis(ms)),
+            reported_first_frame: false,
+            started: Instant::now(),
+            screenshot_path: std::env::var_os("PICA_SCREENSHOT").map(PathBuf::from),
+            screenshot_taken: false,
+            frames_rendered: 0,
+            retry_render_at: None,
+        }
+    }
+
+    fn init_gpu(&mut self, window: Arc<Window>) -> Result<()> {
+        let gpu = Gpu::new(window.clone())?;
+        let renderer = ImageRenderer::new(&gpu.device, gpu.format);
+        let egui_renderer = EguiRenderer::new(&gpu.device, gpu.format, RendererOptions::default());
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+
+        let proxy = self.proxy.clone();
+        let wake = Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::DecodeReady);
+        });
+        let decode = DecodeService::new(self.registry.clone(), None, wake);
+
+        if self.smoke_deadline.is_some() {
+            // Headless verification still needs a visible drawable; make the
+            // throwaway smoke window unmissable and focused.
+            window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+            window.focus_window();
+        }
+        self.window = Some(window.clone());
+        self.gpu = Some(gpu);
+        self.renderer = Some(renderer);
+        self.egui_state = Some(egui_state);
+        self.egui_renderer = Some(egui_renderer);
+        self.decode = Some(decode);
+
+        if !self.gallery.is_empty() {
+            self.load_edits_for_current();
+            self.ensure_display();
+            self.request_prefetch();
+        }
+        window.request_redraw();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Navigation and decode orchestration
+    // ------------------------------------------------------------------
+
+    fn go_relative(&mut self, delta: isize) {
+        let changed = if delta < 0 {
+            self.gallery.prev()
+        } else {
+            self.gallery.next()
+        };
+        if changed {
+            self.after_navigation();
+        }
+    }
+
+    fn after_navigation(&mut self) {
+        self.update_window_title();
+        self.persist_edits_now();
+        self.load_edits_for_current();
+        self.view.reset();
+        self.display = None;
+        self.ensure_display();
+        self.request_prefetch();
+        self.request_redraw();
+    }
+
+    fn set_gallery(&mut self, path: &Path) {
+        self.persist_edits_now();
+        match self.gallery.load_from(path, &self.registry) {
+            Ok(()) => {
+                if let Some(decode) = &self.decode {
+                    decode.cancel_all();
+                }
+                self.frames.clear();
+                self.textures.clear();
+                self.display = None;
+                self.view.reset();
+                self.load_edits_for_current();
+                self.ensure_display();
+                self.update_window_title();
+                self.request_prefetch();
+                self.set_status(format!(
+                    "Opened {} image{}",
+                    self.gallery.len(),
+                    if self.gallery.len() == 1 { "" } else { "s" }
+                ));
+                self.request_redraw();
+            }
+            Err(error) => {
+                self.show_error(format!("Could not open {}: {error:#}", path.display()));
+            }
+        }
+    }
+
+    fn best_cached(&mut self, file_id: u64) -> Option<(DecodeLevel, Arc<DecodedFrame>)> {
+        for level in [
+            DecodeLevel::FullRes,
+            DecodeLevel::ScreenFit,
+            DecodeLevel::Preview,
+        ] {
+            if let Some(frame) = self.frames.get(&FrameKey { file_id, level }) {
+                return Some((level, frame));
+            }
+        }
+        None
+    }
+
+    fn ensure_display(&mut self) {
+        let Some(file_id) = self.gallery.current_id() else {
+            self.display = None;
+            return;
+        };
+
+        let existing = self.textures.get(&file_id).map(|texture| DisplayState {
+            file_id,
+            width: texture.image_width,
+            height: texture.image_height,
+            level: texture.level,
+        });
+        let best = self.best_cached(file_id);
+
+        let upgrade = match (&existing, &best) {
+            (Some(existing), Some((level, _))) => *level > existing.level,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+
+        if upgrade {
+            if let Some((level, frame)) = best {
+                let display = self.upload_texture_for(file_id, level, &frame);
+                self.display = Some(display);
+                return;
+            }
+        }
+        self.display = existing;
+    }
+
+    fn upload_texture_for(
+        &mut self,
+        file_id: u64,
+        level: DecodeLevel,
+        frame: &Arc<DecodedFrame>,
+    ) -> DisplayState {
+        let gpu = self.gpu.as_ref().expect("GPU initialised before upload");
+        let renderer = self
+            .renderer
+            .as_ref()
+            .expect("renderer initialised before upload");
+        let texture = renderer.upload_frame(&gpu.device, &gpu.queue, frame, level);
+        let protect = self.gallery.current_id();
+        self.textures.insert(file_id, texture, protect);
+        let (width, height) = frame.logical_dimensions();
+        DisplayState {
+            file_id,
+            width,
+            height,
+            level,
+        }
+    }
+
+    fn request_prefetch(&mut self) {
+        let Some(current) = self.gallery.current_id() else {
+            return;
+        };
+        let ids = self.gallery.window_ids(WINDOW_RADIUS);
+        if let Some(decode) = &self.decode {
+            decode.cancel_except(&ids);
+        }
+
+        let screen_max = self
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.config.width.max(gpu.config.height))
+            .unwrap_or(2048)
+            .max(256);
+
+        let current_full_texture = self.textures.level(&current) == Some(DecodeLevel::FullRes);
+
+        let mut tasks = Vec::new();
+        let has = |frames: &ByteLru<FrameKey>, level| {
+            frames.contains(&FrameKey {
+                file_id: current,
+                level,
+            })
+        };
+
+        if !current_full_texture && !has(&self.frames, DecodeLevel::ScreenFit) {
+            if let Some(path) = self.gallery.path_at(current) {
+                tasks.push(DecodeTask::new(
+                    current,
+                    path.to_path_buf(),
+                    DecodeLevel::ScreenFit,
+                    Some(screen_max),
+                ));
+            }
+        }
+        if !current_full_texture && !has(&self.frames, DecodeLevel::FullRes) {
+            if let Some(path) = self.gallery.path_at(current) {
+                tasks.push(DecodeTask::new(
+                    current,
+                    path.to_path_buf(),
+                    DecodeLevel::FullRes,
+                    None,
+                ));
+            }
+        }
+        if !self.textures.contains(&current) && !has(&self.frames, DecodeLevel::Preview) {
+            if let Some(path) = self.gallery.path_at(current) {
+                tasks.push(DecodeTask::new(
+                    current,
+                    path.to_path_buf(),
+                    DecodeLevel::Preview,
+                    Some(PREVIEW_DIM),
+                ));
+            }
+        }
+
+        for id in ids {
+            if id == current {
+                continue;
+            }
+            let key = FrameKey {
+                file_id: id,
+                level: DecodeLevel::Preview,
+            };
+            if self.textures.contains(&id) || self.frames.contains(&key) {
+                continue;
+            }
+            if let Some(path) = self.gallery.path_at(id) {
+                tasks.push(DecodeTask::new(
+                    id,
+                    path.to_path_buf(),
+                    DecodeLevel::Preview,
+                    Some(PREVIEW_DIM),
+                ));
+            }
+        }
+
+        if let Some(decode) = &self.decode {
+            for task in tasks {
+                decode.submit(task);
+            }
+        }
+    }
+
+    fn drain_decode_results(&mut self) {
+        let events = self
+            .decode
+            .as_ref()
+            .map(DecodeService::drain)
+            .unwrap_or_default();
+        for event in events {
+            self.handle_decode_event(event);
+        }
+    }
+
+    fn handle_decode_event(&mut self, event: DecodeEvent) {
+        if event.is_cancelled() {
+            return;
+        }
+        let file_id = event.task.file_id;
+        let level = event.task.level;
+        if !self.gallery.neighbours_in_window(file_id, WINDOW_RADIUS) {
+            return;
+        }
+
+        match event.result {
+            Ok(frame) => {
+                self.last_decode_ms = Some(event.elapsed.as_secs_f32() * 1000.0);
+                let frame = Arc::new(frame);
+                self.frames
+                    .insert(FrameKey { file_id, level }, frame.clone());
+
+                let is_current = self.gallery.current_id() == Some(file_id);
+                let should_upload = if is_current {
+                    self.display
+                        .map(|display| level > display.level)
+                        .unwrap_or(true)
+                } else {
+                    level == DecodeLevel::Preview && self.textures.level(&file_id).is_none()
+                };
+
+                if should_upload {
+                    let display = self.upload_texture_for(file_id, level, &frame);
+                    if is_current {
+                        self.display = Some(display);
+                    }
+                }
+                self.request_redraw();
+            }
+            Err(error) => {
+                if !error.is_cancelled() {
+                    self.show_error(format!(
+                        "{}: {error}",
+                        self.gallery
+                            .path_at(file_id)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| format!("file {file_id}"))
+                    ));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sidecars
+    // ------------------------------------------------------------------
+
+    fn load_edits_for_current(&mut self) {
+        self.edits_dirty = false;
+        self.last_edit_at = None;
+        let Some(path) = self.gallery.current().map(Path::to_path_buf) else {
+            self.edits = EditStack::default();
+            return;
+        };
+        match sidecar::load(&path) {
+            Ok(Some(mut stack)) => {
+                stack.normalize();
+                self.edits = stack;
+            }
+            Ok(None) => self.edits = EditStack::default(),
+            Err(error) => {
+                self.show_error(format!(
+                    "Sidecar for {} is unreadable: {error}",
+                    path.display()
+                ));
+                self.edits = EditStack::default();
+            }
+        }
+    }
+
+    fn mark_edited(&mut self) {
+        self.edits.normalize();
+        self.edits_dirty = true;
+        self.last_edit_at = Some(Instant::now());
+        self.request_redraw();
+    }
+
+    fn persist_edits_now(&mut self) {
+        if !self.edits_dirty {
+            return;
+        }
+        let Some(path) = self.gallery.current().map(Path::to_path_buf) else {
+            return;
+        };
+        let mut stack = self.edits.clone();
+        stack.touch();
+        self.writer.write(path, stack);
+        self.edits_dirty = false;
+        self.last_edit_at = None;
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering helpers
+    // ------------------------------------------------------------------
+
+    fn update_window_title(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let title = self
+            .gallery
+            .current()
+            .and_then(|path| path.file_name())
+            .map(|name| format!("Pica — {}", name.to_string_lossy()))
+            .unwrap_or_else(|| "Pica".to_string());
+        window.set_title(&title);
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn viewport(&self) -> Rect {
+        let (width, height) = self.gpu.as_ref().map(Gpu::screen_size).unwrap_or((1, 1));
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(width as f32, height as f32))
+    }
+
+    fn display_dimensions(&self) -> Option<Vec2> {
+        let display = self.display?;
+        Some(view::display_dimensions_size(
+            display.width,
+            display.height,
+            &self.edits,
+        ))
+    }
+
+    fn zoom_percent(&self) -> Option<f32> {
+        let dims = self.display_dimensions()?;
+        let viewport = self.viewport();
+        let fit = view::fit_scale(viewport.size(), dims);
+        Some(self.view.zoom * fit * 100.0)
+    }
+
+    fn level_label(&self) -> &'static str {
+        match self.display.map(|display| display.level) {
+            Some(DecodeLevel::FullRes) => "FULL",
+            Some(DecodeLevel::ScreenFit) => "SCREEN",
+            Some(DecodeLevel::Preview) => "PREVIEW",
+            None => "—",
+        }
+    }
+
+    fn show_error(&mut self, text: impl Into<String>) {
+        self.status = Some(Status {
+            text: text.into(),
+            created: Instant::now(),
+            error: true,
+        });
+        self.request_redraw();
+    }
+
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = Some(Status {
+            text: text.into(),
+            created: Instant::now(),
+            error: false,
+        });
+    }
+
+    fn acquire_surface(&mut self) -> Option<wgpu::SurfaceTexture> {
+        let frame = {
+            let gpu = self.gpu.as_ref()?;
+            gpu.surface.get_current_texture()
+        };
+        match frame {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.reconfigure();
+                }
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                // The window is fully hidden (or minimised). Try again shortly so
+                // it cannot come back blank when the user returns to it.
+                self.retry_render_at = Some(Instant::now() + Duration::from_millis(500));
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Validation => None,
+        }
+    }
+
+    fn render(&mut self) {
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+
+        // Acquire first: an occluded window still builds a UI frame so that
+        // egui's sizing pass completes and the next visible frame is correct.
+        let surface_frame = self.acquire_surface();
+
+        let raw_input = self
+            .egui_state
+            .as_mut()
+            .expect("egui state initialised")
+            .take_egui_input(&window);
+        let ctx = self.egui_ctx.clone();
+        let mut full_output = ctx.run_pass(raw_input, |ctx| self.draw_ui(ctx));
+        let paint_jobs = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        let Some(gpu) = self.gpu.as_ref() else {
+            full_output.textures_delta.clear();
+            return;
+        };
+        let screen = ScreenDescriptor {
+            size_in_pixels: [gpu.config.width, gpu.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+
+        let egui_renderer = self
+            .egui_renderer
+            .as_mut()
+            .expect("egui renderer initialised");
+        for (id, deltas) in &full_output.textures_delta.set {
+            for delta in deltas {
+                egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
+        }
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pica-frame-encoder"),
+            });
+        let user_command_buffers = egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen,
+        );
+
+        let screenshot_ready = self.display.is_some()
+            || self.gallery.is_empty()
+            || self.started.elapsed() >= Duration::from_secs(2);
+        let wants_screenshot = self.screenshot_path.is_some()
+            && !self.screenshot_taken
+            && self.frames_rendered >= 3
+            && self.started.elapsed() >= Duration::from_millis(400)
+            && screenshot_ready;
+        let mut capture = None;
+
+        if let Some(surface_frame) = surface_frame {
+            let target_view = surface_frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            encode_scene(
+                gpu,
+                self.renderer.as_ref().expect("image renderer"),
+                &mut self.textures,
+                self.display,
+                &self.view,
+                &self.edits,
+                egui_renderer,
+                &mut encoder,
+                &target_view,
+                &paint_jobs,
+                &screen,
+            );
+
+            if wants_screenshot {
+                let width = gpu.config.width;
+                let height = gpu.config.height;
+                let buffer = copy_to_readback(
+                    &gpu.device,
+                    &mut encoder,
+                    &surface_frame.texture,
+                    width,
+                    height,
+                );
+                capture = Some((buffer, width, height));
+                self.screenshot_taken = true;
+            }
+
+            let mut command_buffers = user_command_buffers;
+            command_buffers.push(encoder.finish());
+            gpu.queue.submit(command_buffers);
+            gpu.queue.present(surface_frame);
+
+            if !self.reported_first_frame {
+                self.reported_first_frame = true;
+                tracing::info!(
+                    width = gpu.config.width,
+                    height = gpu.config.height,
+                    format = ?gpu.format,
+                    "first frame presented"
+                );
+            }
+        } else if wants_screenshot {
+            // The window is occluded (or headless). Render the exact same scene
+            // into an offscreen texture and read that back instead.
+            let width = gpu.config.width;
+            let height = gpu.config.height;
+            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pica-offscreen-frame"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: gpu.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            encode_scene(
+                gpu,
+                self.renderer.as_ref().expect("image renderer"),
+                &mut self.textures,
+                self.display,
+                &self.view,
+                &self.edits,
+                egui_renderer,
+                &mut encoder,
+                &target_view,
+                &paint_jobs,
+                &screen,
+            );
+            let buffer = copy_to_readback(&gpu.device, &mut encoder, &target, width, height);
+            let mut command_buffers = user_command_buffers;
+            command_buffers.push(encoder.finish());
+            gpu.queue.submit(command_buffers);
+            capture = Some((buffer, width, height));
+            self.screenshot_taken = true;
+        } else {
+            // Keep egui's buffer uploads consistent even though nothing is
+            // presented while the window is occluded.
+            let mut command_buffers = user_command_buffers;
+            command_buffers.push(encoder.finish());
+            gpu.queue.submit(command_buffers);
+        }
+
+        if let Some((buffer, width, height)) = capture {
+            if let Some(path) = self.screenshot_path.clone() {
+                let row_bytes = (width * 4).div_ceil(256) * 256;
+                if let Err(error) = save_screenshot(
+                    &gpu.device,
+                    &buffer,
+                    width,
+                    height,
+                    row_bytes,
+                    gpu.format,
+                    &path,
+                ) {
+                    tracing::error!(%error, "could not save screenshot");
+                } else {
+                    tracing::info!(path = %path.display(), "screenshot saved");
+                }
+            }
+        }
+
+        for id in &full_output.textures_delta.free {
+            egui_renderer.free_texture(id);
+        }
+        full_output.textures_delta.clear();
+
+        self.egui_state
+            .as_mut()
+            .expect("egui state initialised")
+            .handle_platform_output(&window, full_output.platform_output);
+
+        if self.egui_ctx.has_requested_repaint() || self.frames_rendered < 3 {
+            window.request_redraw();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI
+    // ------------------------------------------------------------------
+
+    fn draw_ui(&mut self, ctx: &egui::Context) {
+        let screen = ctx.viewport_rect();
+        let mut edited = false;
+        let mut rotated = 0;
+
+        let title = self
+            .gallery
+            .current()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "No image".to_string());
+
+        egui::Area::new(area_id("pica-titlebar")).fade_in(false)
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width((screen.width() - 30.0).max(200.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("PICA").strong().size(15.0).color(ACCENT));
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(&title).size(13.0));
+                            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Close").size(12.0)).frame(false))
+                                    .clicked()
+                                {
+                                    self.quit = true;
+                                }
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}/{}",
+                                        if self.gallery.is_empty() { 0 } else { self.gallery.index() + 1 },
+                                        self.gallery.len()
+                                    ))
+                                    .size(11.0)
+                                    .color(MUTED),
+                                );
+                                ui.separator();
+                                let level = self.level_label();
+                                let color = if level == "PREVIEW" { MUTED } else { ACCENT };
+                                ui.label(RichText::new(level).size(11.0).color(color))
+                                    .on_hover_text(format!(
+                                        "CPU cache: {:.0} MB / {:.0} MB\nGPU cache: {} textures, {:.0} MB\nFrame: {}×{}",
+                                        self.frames.total_bytes() as f64 / (1024.0 * 1024.0),
+                                        self.frames.max_bytes() as f64 / (1024.0 * 1024.0),
+                                        self.textures.len(),
+                                        self.textures.bytes() as f64 / (1024.0 * 1024.0),
+                                        self.display.map(|d| d.width).unwrap_or(0),
+                                        self.display.map(|d| d.height).unwrap_or(0),
+                                    ));
+                                if let Some(zoom) = self.zoom_percent() {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(format!("{zoom:.0}%"))
+                                            .size(11.0)
+                                            .color(MUTED),
+                                    );
+                                }
+                                if let Some(ms) = self.last_decode_ms {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(format!("{ms:.0} ms"))
+                                            .size(11.0)
+                                            .color(MUTED),
+                                    );
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if self.gallery.is_empty() {
+            egui::Area::new(area_id("pica-empty"))
+                .fade_in(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Pica").size(46.0).strong().color(ACCENT));
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Drop a folder or an image here").size(17.0));
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("or launch:  pica /path/to/photos")
+                                .monospace()
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    });
+                });
+        } else if self.display.is_none() {
+            egui::Area::new(area_id("pica-loading"))
+                .fade_in(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("Loading…").size(16.0).color(MUTED));
+                });
+        }
+
+        // Exposure / contrast / rotation controls.
+        egui::Area::new(area_id("pica-adjust"))
+            .fade_in(false)
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(250.0);
+                        ui.spacing_mut().slider_width = 130.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Exposure").size(12.0));
+                            edited |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.edits.exposure_ev, -4.0..=4.0)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+                            if ui.small_button("0").on_hover_text("Reset").clicked() {
+                                self.edits.exposure_ev = 0.0;
+                                edited = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Contrast").size(12.0));
+                            edited |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.edits.contrast, 0.2..=3.0)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+                            if ui.small_button("0").on_hover_text("Reset").clicked() {
+                                self.edits.contrast = 1.0;
+                                edited = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Rot L").on_hover_text("Rotate left").clicked() {
+                                rotated -= 1;
+                            }
+                            if ui.button("Rot R").on_hover_text("Rotate right").clicked() {
+                                rotated += 1;
+                            }
+                            if ui.button("Reset all").clicked() {
+                                self.edits = EditStack::default();
+                                edited = true;
+                            }
+                        });
+                    });
+            });
+
+        // Shortcut hint.
+        egui::Area::new(area_id("pica-hint")).fade_in(false)
+            .anchor(Align2::LEFT_BOTTOM, egui::vec2(14.0, -14.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Left/Right navigate · scroll zoom · drag pan · F fit · 1:1 · R rotate · [ ] exposure · , . contrast · 0 reset · Esc quit",
+                            )
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                    });
+            });
+
+        if let Some(status) = &self.status {
+            let color = if status.error {
+                Color32::from_rgb(255, 128, 118)
+            } else {
+                Color32::from_rgb(210, 210, 220)
+            };
+            egui::Area::new(area_id("pica-status"))
+                .fade_in(false)
+                .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 52.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_premultiplied(30, 18, 18, 240))
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&status.text).size(12.0).color(color));
+                        });
+                });
+        }
+
+        if rotated != 0 {
+            self.edits.rotation_quarters = (self.edits.rotation_quarters + rotated).rem_euclid(4);
+            self.view.reset();
+            edited = true;
+        }
+        if edited {
+            self.mark_edited();
+        }
+    }
+
+    fn handle_key(&mut self, window: &Window, event: &winit::event::KeyEvent) {
+        let shift = self.modifiers.shift_key();
+        let cmd = self.modifiers.super_key() || self.modifiers.control_key();
+
+        if cmd
+            && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("q") || s.eq_ignore_ascii_case("w"))
+        {
+            self.quit = true;
+            return;
+        }
+        if cmd && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("m")) {
+            window.set_minimized(true);
+            return;
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.quit = true,
+            Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::Backspace) => {
+                self.go_relative(-1)
+            }
+            Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Space) => self.go_relative(1),
+            Key::Named(NamedKey::Home) => {
+                if self.gallery.first() {
+                    self.after_navigation();
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if self.gallery.last() {
+                    self.after_navigation();
+                }
+            }
+            Key::Named(NamedKey::F11) => {
+                self.fullscreen = !self.fullscreen;
+                window.set_fullscreen(if self.fullscreen {
+                    Some(Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
+            }
+            Key::Character(text) => {
+                let key = text.to_lowercase();
+                match key.as_str() {
+                    "f" => {
+                        self.view.reset();
+                        self.request_redraw();
+                    }
+                    "1" => {
+                        if let Some(dims) = self.display_dimensions() {
+                            self.view.zoom_actual_pixels(self.viewport(), dims);
+                            self.request_redraw();
+                        }
+                    }
+                    "0" => {
+                        self.edits = EditStack::default();
+                        self.mark_edited();
+                    }
+                    "r" => {
+                        let delta = if shift { -1 } else { 1 };
+                        self.edits.rotation_quarters =
+                            (self.edits.rotation_quarters + delta).rem_euclid(4);
+                        self.view.reset();
+                        self.mark_edited();
+                    }
+                    "[" => {
+                        self.edits.exposure_ev = (self.edits.exposure_ev - 0.1).clamp(-4.0, 4.0);
+                        self.mark_edited();
+                    }
+                    "]" => {
+                        self.edits.exposure_ev = (self.edits.exposure_ev + 0.1).clamp(-4.0, 4.0);
+                        self.mark_edited();
+                    }
+                    "," => {
+                        self.edits.contrast = (self.edits.contrast - 0.05).clamp(0.2, 3.0);
+                        self.mark_edited();
+                    }
+                    "." => {
+                        self.edits.contrast = (self.edits.contrast + 0.05).clamp(0.2, 3.0);
+                        self.mark_edited();
+                    }
+                    "+" | "=" => {
+                        if let Some(dims) = self.display_dimensions() {
+                            self.view.zoom_center(self.viewport(), dims, 1.25);
+                            self.request_redraw();
+                        }
+                    }
+                    "-" => {
+                        if let Some(dims) = self.display_dimensions() {
+                            self.view.zoom_center(self.viewport(), dims, 0.8);
+                            self.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(deprecated)]
+fn area_id(name: &str) -> Id {
+    Id::new(name)
+}
+
+fn configure_egui(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.visuals = egui::Visuals::dark();
+        style.visuals.override_text_color = Some(Color32::from_rgb(225, 225, 230));
+        style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 24, 30);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 38, 46);
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 52, 62);
+        style.visuals.widgets.active.bg_fill = ACCENT;
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    });
+}
+
+impl ApplicationHandler<UserEvent> for PicaApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title("Pica")
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_theme(Some(winit::window::Theme::Dark))
+            .with_inner_size(LogicalSize::new(1280.0, 860.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                tracing::error!(%error, "could not create window");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        if let Err(error) = self.init_gpu(window) {
+            tracing::error!(%error, "GPU initialisation failed");
+            eprintln!("Pica could not start: {error:#}");
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
+        self.drain_decode_results();
+        self.request_redraw();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+
+        let mut consumed = false;
+        if let Some(state) = self.egui_state.as_mut() {
+            let response = state.on_window_event(&window, &event);
+            consumed = response.consumed;
+            if response.repaint {
+                window.request_redraw();
+            }
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.quit = true;
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.resize(size.width, size.height);
+                }
+                if let Some(dims) = self.display_dimensions() {
+                    self.view.clamp_pan(self.viewport(), dims);
+                }
+                window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                self.render();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some(Pos2::new(position.x as f32, position.y as f32));
+                if self.view.is_dragging() {
+                    let position = Pos2::new(position.x as f32, position.y as f32);
+                    let delta = self.view.drag_to(position);
+                    if let Some(dims) = self.display_dimensions() {
+                        self.view.pan_by(self.viewport(), dims, delta);
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button != MouseButton::Left {
+                    return;
+                }
+                match state {
+                    ElementState::Pressed => {
+                        let Some(position) = self.cursor else {
+                            return;
+                        };
+                        let scale = window.scale_factor() as f32;
+                        let top_bar = 46.0 * scale;
+                        let width = window.inner_size().width as f32;
+                        let over_close_button =
+                            position.x > width - 110.0 * scale && position.y < top_bar;
+
+                        if position.y < top_bar && !over_close_button {
+                            let _ = window.drag_window();
+                        } else if !consumed {
+                            let now = Instant::now();
+                            let double_click = self.last_click.is_some_and(|(when, where_)| {
+                                now.duration_since(when) < Duration::from_millis(350)
+                                    && (where_ - position).length() < 8.0 * scale
+                            });
+                            self.last_click = Some((now, position));
+
+                            if double_click {
+                                self.view.end_drag();
+                                if let Some(dims) = self.display_dimensions() {
+                                    if self.view.is_zoomed() {
+                                        self.view.reset();
+                                    } else {
+                                        self.view.zoom_at(self.viewport(), dims, position, 2.5);
+                                    }
+                                    window.request_redraw();
+                                }
+                            } else if !consumed {
+                                self.view.begin_drag(position);
+                            }
+                        }
+                    }
+                    ElementState::Released => {
+                        self.view.end_drag();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if consumed {
+                    return;
+                }
+                let Some(dims) = self.display_dimensions() else {
+                    return;
+                };
+                let cursor = self.cursor.unwrap_or_else(|| self.viewport().center());
+                let viewport = self.viewport();
+                let changed = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        self.view.zoom_at(viewport, dims, cursor, (y * 0.16).exp())
+                    }
+                    MouseScrollDelta::PixelDelta(position) => {
+                        self.view.pan_by(
+                            viewport,
+                            dims,
+                            Vec2::new(-position.x as f32, -position.y as f32),
+                        );
+                        true
+                    }
+                };
+                if changed {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                if consumed {
+                    return;
+                }
+                if let Some(dims) = self.display_dimensions() {
+                    let cursor = self.cursor.unwrap_or_else(|| self.viewport().center());
+                    let factor = (1.0 + delta as f32).clamp(0.5, 2.0);
+                    if self.view.zoom_at(self.viewport(), dims, cursor, factor) {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed {
+                    self.handle_key(&window, &event);
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.set_gallery(&path);
+            }
+            WindowEvent::Focused(false) => {
+                self.persist_edits_now();
+            }
+            _ => {}
+        }
+
+        if self.quit {
+            self.persist_edits_now();
+            event_loop.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(deadline) = self.smoke_deadline {
+            if Instant::now() >= deadline {
+                tracing::info!("smoke-test window lifetime elapsed; exiting");
+                self.quit = true;
+            }
+        }
+        if self.quit {
+            self.persist_edits_now();
+            event_loop.exit();
+            return;
+        }
+
+        if self.edits_dirty {
+            if let Some(last) = self.last_edit_at {
+                let deadline = last + SIDECAR_DEBOUNCE;
+                if Instant::now() >= deadline {
+                    self.persist_edits_now();
+                } else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                    return;
+                }
+            }
+        }
+
+        if let Some(status) = &self.status {
+            if status.created.elapsed() > STATUS_TTL {
+                self.status = None;
+                self.request_redraw();
+            }
+        }
+
+        if self.egui_ctx.has_requested_repaint() {
+            self.request_redraw();
+        }
+
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.persist_edits_now();
+        if let Some(decode) = self.decode.as_mut() {
+            decode.shutdown();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_scene(
+    gpu: &Gpu,
+    renderer: &ImageRenderer,
+    textures: &mut TextureCache,
+    display: Option<DisplayState>,
+    view: &ViewState,
+    edits: &EditStack,
+    egui_renderer: &mut EguiRenderer,
+    encoder: &mut wgpu::CommandEncoder,
+    target_view: &wgpu::TextureView,
+    paint_jobs: &[egui::ClippedPrimitive],
+    screen: &ScreenDescriptor,
+) {
+    let viewport = Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(gpu.config.width as f32, gpu.config.height as f32),
+    );
+    let mut drew_image = false;
+    if let Some(display) = display {
+        if let Some(texture) = textures.get(&display.file_id) {
+            let dims = view::display_dimensions_size(display.width, display.height, edits);
+            let rect = view.image_rect(viewport, dims);
+            renderer.render(
+                &gpu.queue,
+                encoder,
+                target_view,
+                texture,
+                (gpu.config.width as f32, gpu.config.height as f32),
+                [rect.min.x, rect.min.y, rect.width(), rect.height()],
+                edits.crop,
+                edits.normalized_rotation(),
+                edits.exposure_ev,
+                edits.contrast,
+            );
+            drew_image = true;
+        }
+    }
+    if !drew_image {
+        renderer.clear(encoder, target_view);
+    }
+
+    let attachments = [Some(wgpu::RenderPassColorAttachment {
+        view: target_view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Load,
+            store: wgpu::StoreOp::Store,
+        },
+    })];
+    let mut pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pica-egui-pass"),
+            color_attachments: &attachments,
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+        .forget_lifetime();
+    egui_renderer.render(&mut pass, paint_jobs, screen);
+}
+
+fn copy_to_readback(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> wgpu::Buffer {
+    let row_bytes = (width * 4).div_ceil(256) * 256;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pica-screenshot"),
+        size: u64::from(row_bytes) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    buffer
+}
+
+fn save_screenshot(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    format: wgpu::TextureFormat,
+    path: &Path,
+) -> Result<()> {
+    use anyhow::{bail, Context};
+
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|error| anyhow::anyhow!("device poll failed: {error}"))?;
+    rx.recv()
+        .context("screenshot channel closed")?
+        .context("screenshot buffer mapping failed")?;
+
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|error| anyhow::anyhow!("screenshot mapping failed: {error}"))?;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let swap_red_blue =
+        format == wgpu::TextureFormat::Bgra8Unorm || format == wgpu::TextureFormat::Bgra8UnormSrgb;
+    for row in 0..height {
+        let start = (row * row_bytes) as usize;
+        let end = start + (width * 4) as usize;
+        for px in mapped[start..end].chunks_exact(4) {
+            if swap_red_blue {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            } else {
+                rgba.extend_from_slice(px);
+            }
+        }
+    }
+    drop(mapped);
+    buffer.unmap();
+
+    if !matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+            | wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+    ) {
+        bail!("screenshot format {format:?} is not supported");
+    }
+
+    let image = image::RgbaImage::from_raw(width, height, rgba)
+        .context("screenshot dimensions do not match data")?;
+    image
+        .save_with_format(path, image::ImageFormat::Png)
+        .with_context(|| format!("could not write {}", path.display()))?;
+    Ok(())
+}
+
+impl Drop for PicaApp {
+    fn drop(&mut self) {
+        self.persist_edits_now();
+        if let Some(decode) = self.decode.as_mut() {
+            decode.shutdown();
+        }
+    }
+}

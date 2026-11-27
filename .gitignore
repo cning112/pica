@@ -1,0 +1,10 @@
+# Rust / build output
+/target
+/.cargo-home
+*.log
+
+# Generated sample photos (see examples/make_samples.rs)
+/samples
+
+# macOS
+.DS_Store

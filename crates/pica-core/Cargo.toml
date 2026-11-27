@@ -1,0 +1,25 @@
+[package]
+name = "pica-core"
+description = "Decoding, metadata, caching, indexing and non-destructive edit core for Pica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+jpeg-decoder.workspace = true
+kamadak-exif.workspace = true
+lru.workspace = true
+notify.workspace = true
+qcms.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tempfile = "3"

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["crates/pica-core", "crates/pica"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+crossbeam-channel = "0.5"
+egui = { version = "0.37", features = ["default_fonts"] }
+egui-wgpu = "0.37"
+egui-winit = "0.37"
+jpeg-decoder = "0.3"
+lru = "0.19"
+kamadak-exif = "0.6"
+notify = "9.0"
+pollster = "0.4"
+qcms = "0.3"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "30.0"
+winit = "0.30.13"
+
+# Keep `cargo build` fast and debuggable for the app while still optimising
+# image decode/codec dependencies, which dominate frame time in debug builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

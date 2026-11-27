@@ -1,0 +1,420 @@
+//! Minimal, allocation-conscious JPEG metadata access.
+//!
+//! Three things are needed *before* (or alongside) decoding:
+//!  * EXIF orientation, so pixels can be normalized immediately;
+//!  * the embedded EXIF thumbnail, used for the level-0 preview;
+//!  * the embedded ICC profile, used for colour management.
+//!
+//! JPEG stores EXIF in an APP1 segment and ICC in APP2 segments. `jpeg-decoder`
+//! already reassembles ICC chunks for us; the EXIF segment is scanned directly
+//! here so orientation and the thumbnail are available before the main decode
+//! starts (which is what makes the level-0 preview possible at all).
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::error::{PicaError, Result};
+
+/// Orientation plus the (optional) embedded thumbnail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExifInfo {
+    /// EXIF orientation of the primary image; 1 (normal) when absent/invalid.
+    pub orientation: u16,
+    pub thumbnail: Option<ExifThumbnail>,
+}
+
+impl Default for ExifInfo {
+    fn default() -> Self {
+        Self {
+            orientation: 1,
+            thumbnail: None,
+        }
+    }
+}
+
+/// JPEG bytes of the EXIF thumbnail plus the orientation it was stored with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExifThumbnail {
+    pub jpeg: Vec<u8>,
+    /// Orientation declared in IFD1 (or inherited from IFD0).
+    pub orientation: u16,
+}
+
+/// Scans a JPEG file's header segments and returns the TIFF/EXIF payload.
+///
+/// Only the header is read (the scan stops at SOS), so this is cheap even for
+/// large images. Missing or malformed EXIF yields `Ok(None)`; an I/O failure is
+/// reported so the caller can distinguish "no metadata" from "unreadable file".
+pub fn read_jpeg_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = File::open(path).map_err(|e| PicaError::io(path, e))?;
+    let mut reader = BufReader::new(file);
+
+    let mut magic = [0u8; 2];
+    if reader.read_exact(&mut magic).is_err() || magic != [0xFF, 0xD8] {
+        return Ok(None);
+    }
+
+    loop {
+        let mut byte = [0u8; 1];
+        if reader.read_exact(&mut byte).is_err() {
+            return Ok(None);
+        }
+        if byte[0] != 0xFF {
+            // Not where a marker should start; resynchronise on the next 0xFF.
+            continue;
+        }
+
+        // Skip fill bytes (`0xFF 0xFF ...`) and find the actual marker code.
+        let marker = loop {
+            if reader.read_exact(&mut byte).is_err() {
+                return Ok(None);
+            }
+            if byte[0] != 0xFF {
+                break byte[0];
+            }
+        };
+
+        // Standalone markers carry no length field.
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            // End of image / start of scan: no EXIF found before pixel data.
+            return Ok(None);
+        }
+
+        let mut len_bytes = [0u8; 2];
+        if reader.read_exact(&mut len_bytes).is_err() {
+            return Ok(None);
+        }
+        let len = u16::from_be_bytes(len_bytes);
+        if len < 2 {
+            return Ok(None);
+        }
+        let payload_len = usize::from(len - 2);
+
+        if marker == 0xE1 {
+            if payload_len > 4 * 1024 * 1024 {
+                reader
+                    .seek(SeekFrom::Current(payload_len as i64))
+                    .map_err(|e| PicaError::io(path, e))?;
+                continue;
+            }
+            let mut payload = vec![0u8; payload_len];
+            if reader.read_exact(&mut payload).is_err() {
+                return Ok(None);
+            }
+            if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
+                return Ok(Some(tiff.to_vec()));
+            }
+            // XMP or other APP1 payload: keep scanning.
+        } else {
+            reader
+                .seek(SeekFrom::Current(payload_len as i64))
+                .map_err(|e| PicaError::io(path, e))?;
+        }
+    }
+}
+
+/// Parses orientation and the embedded thumbnail out of a TIFF/EXIF block.
+///
+/// Orientation is read through `kamadak-exif` (well-tested against real camera
+/// files); the IFD1 thumbnail offsets are read by the small TIFF walker below
+/// because `kamadak-exif` intentionally does not expose raw thumbnail bytes.
+pub fn parse_exif(tiff: &[u8]) -> ExifInfo {
+    let manual_orientation = Tiff::new(tiff)
+        .and_then(|t| t.primary_orientation())
+        .unwrap_or(1);
+    let orientation = read_orientation_kamadak(tiff).unwrap_or(manual_orientation);
+    let orientation = normalize_orientation(orientation);
+
+    let thumbnail = Tiff::new(tiff).and_then(|t| t.thumbnail(orientation));
+    ExifInfo {
+        orientation,
+        thumbnail,
+    }
+}
+
+/// Convenience: scan + parse in one call.
+pub fn read_exif(path: &Path) -> Result<ExifInfo> {
+    match read_jpeg_exif_payload(path)? {
+        Some(tiff) => Ok(parse_exif(&tiff)),
+        None => Ok(ExifInfo::default()),
+    }
+}
+
+fn normalize_orientation(value: u32) -> u16 {
+    if (1..=8).contains(&value) {
+        value as u16
+    } else {
+        1
+    }
+}
+
+fn read_orientation_kamadak(tiff: &[u8]) -> Option<u32> {
+    let mut reader = exif::Reader::new();
+    reader.continue_on_error(true);
+    let exif = reader.read_raw(tiff.to_vec()).ok()?;
+    let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    field.value.get_uint(0)
+}
+
+/// A tiny bounds-checked TIFF reader. Only what EXIF IFD0/IFD1 need.
+struct Tiff<'a> {
+    data: &'a [u8],
+    le: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IfdEntry {
+    tag: u16,
+    /// Offset of the 12-byte entry itself, used to read inline values.
+    entry_offset: usize,
+}
+
+struct Ifd {
+    entries: Vec<IfdEntry>,
+    next_offset: u32,
+}
+
+impl<'a> Tiff<'a> {
+    fn new(data: &'a [u8]) -> Option<Self> {
+        if data.len() < 8 {
+            return None;
+        }
+        let le = match &data[0..2] {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        let tiff = Self { data, le };
+        // The magic 42 at offset 2 is what distinguishes TIFF from other payloads.
+        if tiff.u16(2)? != 42 {
+            return None;
+        }
+        Some(tiff)
+    }
+
+    fn u16(&self, offset: usize) -> Option<u16> {
+        let bytes = self.data.get(offset..offset + 2)?;
+        Some(if self.le {
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        } else {
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        })
+    }
+
+    fn u32(&self, offset: usize) -> Option<u32> {
+        let bytes = self.data.get(offset..offset + 4)?;
+        Some(if self.le {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        })
+    }
+
+    fn ifd(&self, offset: u32) -> Option<Ifd> {
+        let offset = usize::try_from(offset).ok()?;
+        let count = usize::from(self.u16(offset)?);
+        // Guard against a corrupt count causing a huge allocation.
+        if count > 4096 {
+            return None;
+        }
+        let entries_start = offset.checked_add(2)?;
+        let entries_end = entries_start.checked_add(count.checked_mul(12)?)?;
+        if entries_end > self.data.len() {
+            return None;
+        }
+
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = entries_start + i * 12;
+            entries.push(IfdEntry {
+                tag: self.u16(base)?,
+                entry_offset: base,
+            });
+        }
+        let next_offset = self.u32(entries_end).unwrap_or(0);
+        Some(Ifd {
+            entries,
+            next_offset,
+        })
+    }
+
+    fn primary_orientation(&self) -> Option<u32> {
+        let ifd0_offset = self.u32(4)?;
+        let ifd0 = self.ifd(ifd0_offset)?;
+        let entry = ifd0.entries.iter().find(|e| e.tag == 0x0112)?;
+        Some(u32::from(self.u16(entry.entry_offset + 8)?))
+    }
+
+    /// Reads the value field of an entry that is known to hold a LONG.
+    fn entry_long(&self, entry: &IfdEntry) -> Option<u32> {
+        self.u32(entry.entry_offset + 8)
+    }
+
+    fn thumbnail(&self, primary_orientation: u16) -> Option<ExifThumbnail> {
+        let ifd0_offset = self.u32(4)?;
+        let ifd0 = self.ifd(ifd0_offset)?;
+        if ifd0.next_offset == 0 {
+            return None;
+        }
+        let ifd1 = self.ifd(ifd0.next_offset)?;
+
+        let thumb_orientation = ifd1
+            .entries
+            .iter()
+            .find(|e| e.tag == 0x0112)
+            .and_then(|e| self.u16(e.entry_offset + 8))
+            .map(|v| normalize_orientation(u32::from(v)))
+            .unwrap_or(primary_orientation);
+
+        // The invariant from the handoff: only trust the thumbnail when its
+        // orientation agrees with the primary image. Otherwise it would appear
+        // rotated relative to the decoded main image.
+        if thumb_orientation != primary_orientation {
+            return None;
+        }
+
+        let offset = ifd1
+            .entries
+            .iter()
+            .find(|e| e.tag == 0x0201)
+            .and_then(|e| self.entry_long(e))?;
+        let length = ifd1
+            .entries
+            .iter()
+            .find(|e| e.tag == 0x0202)
+            .and_then(|e| self.entry_long(e))?;
+
+        let start = usize::try_from(offset).ok()?;
+        let length = usize::try_from(length).ok()?;
+        let end = start.checked_add(length)?;
+        if length == 0 || end > self.data.len() {
+            return None;
+        }
+        let jpeg = &self.data[start..end];
+        if !jpeg.starts_with(&[0xFF, 0xD8]) {
+            return None;
+        }
+
+        Some(ExifThumbnail {
+            jpeg: jpeg.to_vec(),
+            orientation: thumb_orientation,
+        })
+    }
+}
+
+/// Builds a minimal little-endian TIFF/EXIF block. Test utility, also useful
+/// for generating fixtures in integration tests.
+#[doc(hidden)]
+pub fn build_tiff(orientation: u16, thumbnail: Option<&[u8]>) -> Vec<u8> {
+    // Layout: header (8) | IFD0 (2 + 12 + 4) | IFD1 (2 + 3*12 + 4) | thumb
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+
+    // IFD0: one Orientation SHORT entry.
+    let ifd0_offset = 8usize;
+    let ifd1_offset = ifd0_offset + 2 + 12 + 4;
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+    out.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&u32::from(orientation).to_le_bytes()); // inline value
+    out.extend_from_slice(&(ifd1_offset as u32).to_le_bytes()); // next IFD
+
+    // IFD1: Orientation, JPEGInterchangeFormat, JPEGInterchangeFormatLength.
+    let thumb_offset = ifd1_offset + 2 + 3 * 12 + 4;
+    let thumb_len = thumbnail.map(|t| t.len()).unwrap_or(0) as u32;
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&0x0112u16.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&u32::from(orientation).to_le_bytes());
+    out.extend_from_slice(&0x0201u16.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes()); // LONG
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(thumb_offset as u32).to_le_bytes());
+    out.extend_from_slice(&0x0202u16.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&thumb_len.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+    if let Some(thumb) = thumbnail {
+        out.extend_from_slice(thumb);
+    }
+    out
+}
+
+/// Wraps a TIFF/EXIF payload in a JPEG APP1 segment (`Exif\0\0` prefix) so it
+/// can be spliced into a JPEG immediately after the SOI marker.
+#[doc(hidden)]
+pub fn build_app1_segment(tiff: &[u8]) -> Vec<u8> {
+    let payload_len = 2 + 6 + tiff.len(); // length field + "Exif\0\0" + TIFF
+    let mut out = Vec::with_capacity(payload_len + 2);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(tiff);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_orientation_big_and_little_endian() {
+        let tiff = build_tiff(6, None);
+        assert_eq!(parse_exif(&tiff).orientation, 6);
+
+        // Hand-build a big-endian variant of the same IFD0-only block.
+        let mut be = Vec::new();
+        be.extend_from_slice(b"MM");
+        be.extend_from_slice(&42u16.to_be_bytes());
+        be.extend_from_slice(&8u32.to_be_bytes());
+        be.extend_from_slice(&1u16.to_be_bytes());
+        be.extend_from_slice(&0x0112u16.to_be_bytes());
+        be.extend_from_slice(&3u16.to_be_bytes());
+        be.extend_from_slice(&1u32.to_be_bytes());
+        be.extend_from_slice(&3u16.to_be_bytes());
+        be.extend_from_slice(&0u16.to_be_bytes());
+        be.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(parse_exif(&be).orientation, 3);
+    }
+
+    #[test]
+    fn invalid_orientation_falls_back_to_one() {
+        let tiff = build_tiff(99, None);
+        assert_eq!(parse_exif(&tiff).orientation, 1);
+    }
+
+    #[test]
+    fn extracts_thumbnail_when_orientation_matches() {
+        let fake_jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
+        let tiff = build_tiff(6, Some(&fake_jpeg));
+        let info = parse_exif(&tiff);
+        let thumb = info.thumbnail.expect("thumbnail should be extracted");
+        assert_eq!(thumb.jpeg, fake_jpeg);
+        assert_eq!(thumb.orientation, 6);
+    }
+
+    #[test]
+    fn rejects_non_tiff_payloads() {
+        assert_eq!(parse_exif(b"not a tiff block").orientation, 1);
+        assert_eq!(parse_exif(&[]).orientation, 1);
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_thumbnail_offsets() {
+        let fake_jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
+        let mut tiff = build_tiff(1, Some(&fake_jpeg));
+        // IFD0 is 18 bytes (header 8 + IFD 18), IFD1 starts at 26; its second
+        // entry (JPEGInterchangeFormat) starts at 40 and its value field at 48.
+        tiff[48..52].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+        assert!(parse_exif(&tiff).thumbnail.is_none());
+    }
+}

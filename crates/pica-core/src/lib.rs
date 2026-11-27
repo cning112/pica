@@ -1,0 +1,27 @@
+//! Pica core: decoding, metadata, caches, edit sidecars and indexing.
+//!
+//! This crate is deliberately UI-free and GPU-free so its behaviour can be
+//! tested on headless CI machines. The desktop binary lives in `crates/pica`.
+//!
+//! See `ARCHITECTURE.md` at the repository root for the invariants this code is
+//! expected to uphold.
+
+#![forbid(unsafe_code)]
+
+pub mod cache;
+pub mod color;
+pub mod decode;
+pub mod error;
+pub mod formats;
+pub mod image_buf;
+pub mod metadata;
+pub mod sidecar;
+
+pub use decode::{DecodeEvent, DecodeLevel, DecodePriority, DecodeService, DecodeTask};
+pub use error::{PicaError, Result};
+pub use formats::{DecodedFrame, DecoderRegistry, FormatDecoder, Probe};
+pub use image_buf::ImageBuf;
+pub use sidecar::{CropRect, EditStack, SidecarWriter};
+
+/// Semantic version of the core crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

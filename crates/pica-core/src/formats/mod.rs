@@ -1,0 +1,218 @@
+//! Format decoders behind a single trait.
+//!
+//! Phase 1 ships JPEG. The trait deliberately exposes three decode entry points
+//! (fast preview, viewport-scaled, full) so HEIC/AVIF/RAW decoders can be added
+//! without the app learning anything new.
+
+mod jpeg;
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use crate::error::{PicaError, Result};
+use crate::image_buf::ImageBuf;
+use crate::metadata::ExifInfo;
+
+pub use jpeg::JpegFormat;
+
+/// Header-only information, cheap enough to gather while scanning a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub format: &'static str,
+    /// Dimensions as stored on disk (before EXIF orientation).
+    pub width: u32,
+    pub height: u32,
+    pub orientation: u16,
+    pub has_embedded_thumbnail: bool,
+    pub has_icc_profile: bool,
+}
+
+/// A decoded frame, already normalized for display.
+#[derive(Debug, Clone)]
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// EXIF-oriented and (where applicable) ICC-corrected RGBA8.
+    pub pixels_rgba8: Vec<u8>,
+    /// True for EXIF-thumbnail / low-resolution placeholders.
+    pub is_preview: bool,
+    /// Orientation that was applied to produce this frame.
+    pub orientation: u16,
+    /// Whether an ICC → sRGB transform was applied.
+    pub icc_applied: bool,
+    /// Dimensions before orientation was applied.
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+impl DecodedFrame {
+    pub fn byte_len(&self) -> usize {
+        self.pixels_rgba8.len()
+    }
+
+    pub fn image_buf(&self) -> Result<ImageBuf> {
+        ImageBuf::from_rgba8(self.width, self.height, self.pixels_rgba8.clone())
+    }
+
+    /// Number of bytes this frame costs in a cache.
+    pub fn footprint(&self) -> usize {
+        self.pixels_rgba8.capacity().max(self.pixels_rgba8.len())
+    }
+
+    /// Dimensions of the *full-resolution* image after EXIF orientation.
+    ///
+    /// A preview frame may be much smaller than the image it represents; view
+    /// geometry must use these dimensions so zoom percentages stay honest.
+    pub fn logical_dimensions(&self) -> (u32, u32) {
+        let (width, height) = (self.source_width.max(1), self.source_height.max(1));
+        if (5..=8).contains(&self.orientation) {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+}
+
+/// The pluggable decoder interface from the architecture handoff.
+pub trait FormatDecoder: Send + Sync {
+    /// Human-readable format name (e.g. "JPEG").
+    fn name(&self) -> &'static str;
+
+    /// Whether this decoder handles `ext` (lowercase, without the dot).
+    fn supports(&self, ext: &str) -> bool;
+
+    /// Reads dimensions and metadata without decoding pixels.
+    fn probe(&self, path: &Path) -> Result<Probe>;
+
+    /// Level 0: the cheapest acceptable pixels. May use an embedded EXIF
+    /// thumbnail, and may fall back to a tiny scaled decode. `Ok(None)` means
+    /// this format has no preview path at all.
+    fn decode_fast_preview(&self, path: &Path, cancel: &AtomicBool)
+        -> Result<Option<DecodedFrame>>;
+
+    /// Level 1: decode-to-fit using codec-native downscaling (JPEG DCT scaling).
+    fn decode_scaled(&self, path: &Path, max_dim: u32, cancel: &AtomicBool)
+        -> Result<DecodedFrame>;
+
+    /// Level 2: full-resolution decode.
+    fn decode_full(&self, path: &Path, cancel: &AtomicBool) -> Result<DecodedFrame>;
+}
+
+/// Maps file extensions to decoders.
+pub struct DecoderRegistry {
+    decoders: Vec<Box<dyn FormatDecoder>>,
+}
+
+impl Default for DecoderRegistry {
+    fn default() -> Self {
+        Self::new_default()
+    }
+}
+
+impl DecoderRegistry {
+    pub fn new_default() -> Self {
+        Self {
+            decoders: vec![Box::new(JpegFormat)],
+        }
+    }
+
+    pub fn register(&mut self, decoder: Box<dyn FormatDecoder>) {
+        self.decoders.push(decoder);
+    }
+
+    pub fn decoder_for(&self, path: &Path) -> Option<&dyn FormatDecoder> {
+        let ext = extension_of(path)?;
+        self.decoders
+            .iter()
+            .find(|d| d.supports(&ext))
+            .map(|d| d.as_ref())
+    }
+
+    pub fn supports(&self, path: &Path) -> bool {
+        self.decoder_for(path).is_some()
+    }
+
+    /// Extensions handled by the registered decoders (lowercase, no dot).
+    pub fn supported_extensions(&self) -> Vec<String> {
+        // Decoders do not enumerate extensions, so probe a representative set.
+        const CANDIDATES: &[&str] = &[
+            "jpg", "jpeg", "jpe", "jfif", "png", "webp", "avif", "heic", "heif", "tif", "tiff",
+            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+        ];
+        CANDIDATES
+            .iter()
+            .filter(|ext| self.decoders.iter().any(|d| d.supports(ext)))
+            .map(|ext| (*ext).to_string())
+            .collect()
+    }
+}
+
+pub fn extension_of(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+}
+
+pub fn require_decoder<'a>(
+    registry: &'a DecoderRegistry,
+    path: &Path,
+) -> Result<&'a dyn FormatDecoder> {
+    registry.decoder_for(path).ok_or_else(|| {
+        PicaError::Unsupported(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("<no extension>")
+                .to_string(),
+        )
+    })
+}
+
+/// Shared helper: finish a decoded buffer into a display frame.
+pub(crate) fn finish_frame(
+    image: ImageBuf,
+    info: &ExifInfo,
+    icc: Option<&[u8]>,
+    is_preview: bool,
+    cancel: &AtomicBool,
+    source_width: u32,
+    source_height: u32,
+) -> Result<DecodedFrame> {
+    let orientation = info.orientation;
+    let mut image = image.oriented(orientation);
+    let icc_applied = crate::color::normalize_to_srgb(&mut image, icc, cancel)?;
+    let (width, height) = image.dimensions();
+    Ok(DecodedFrame {
+        width,
+        height,
+        pixels_rgba8: image.into_rgba8(),
+        is_preview,
+        orientation,
+        icc_applied,
+        source_width,
+        source_height,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_matching_is_case_insensitive() {
+        assert_eq!(
+            extension_of(Path::new("/tmp/Photo.JPG")).as_deref(),
+            Some("jpg")
+        );
+        assert_eq!(extension_of(Path::new("/tmp/photo")), None);
+    }
+
+    #[test]
+    fn default_registry_recognises_jpeg_only_for_now() {
+        let registry = DecoderRegistry::new_default();
+        assert!(registry.supports(Path::new("a.jpg")));
+        assert!(registry.supports(Path::new("a.JPEG")));
+        assert!(!registry.supports(Path::new("a.png")));
+        assert!(registry.supported_extensions().contains(&"jpg".to_string()));
+    }
+}

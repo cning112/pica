@@ -1,0 +1,301 @@
+# Pica Architecture
+
+**Status:** Phase 1 (standalone viewer) complete. Phase 2 (non-destructive editing) is
+mostly complete: GPU adjustments, rotation and atomic sidecars are implemented; crop
+handles and the export baker are still open. Phases 3a/3b are designed but not yet built.
+
+Pica is a clean-room desktop photo manager inspired by the workflow of Google Picasa.
+It contains no code or assets from proprietary binaries; all behaviour is implemented
+from public formats (JPEG/EXIF/ICC) and documented APIs.
+
+---
+
+## 1. Goals
+
+| Goal | Target | How Pica gets there |
+|---|---|---|
+| Instant opening | < 10 ms perceived | level-0 EXIF preview + DCT-scaled decode + neighbour prefetch |
+| Instant stepping | 0 ms perceived | `[current-2 .. current+2]` previews precached and pre-uploaded |
+| Non-destructive edits | never rewrite originals | per-image `.sidecar.json`, GPU-only adjustments |
+| Crash-safe persistence | no truncated sidecars | temp file → `sync_all` → atomic `rename` |
+| Direct filesystem library | no import step | scan folders, `notify` + reconciliation (Phase 3) |
+| Colour accuracy | EXIF + ICC correct | orientation normalization + qcms ICC→sRGB, linear-light shaders |
+| Bounded memory | no OOM on huge libraries | byte-budgeted CPU LRU, count/byte-budgeted GPU LRU |
+
+---
+
+## 2. Stack
+
+| Layer | Choice |
+|---|---|
+| Language | Rust 2021, stable toolchain pinned via `rust-toolchain.toml` |
+| Window/event loop | `winit` 0.30 |
+| GPU | `wgpu` 30, WGSL |
+| Overlay UI | `egui` 0.37 + `egui-wgpu` + `egui-winit` |
+| JPEG | `jpeg-decoder` 0.3 (DCT shrink-on-load: 1/8, 1/4, 1/2, 1) |
+| EXIF | `kamadak-exif` + a small TIFF walker for IFD1 thumbnails |
+| Colour | `qcms` 0.3 |
+| Sidecars | `serde` + `serde_json` |
+| Phase 3 index | `rusqlite` (WAL), `notify` — dependencies already present |
+
+`wgpu`/`winit`/`egui` were pinned to a mutually compatible set (`wgpu 30`, `winit 0.30.13`,
+`egui-wgpu 0.37` depends on both). Do not bump one without checking the others.
+
+---
+
+## 3. Workspace layout
+
+```
+crates/
+  pica-core/                 UI-free, testable core
+    src/error.rs             typed errors + cancellation helper
+    src/image_buf.rs         RGBA8 buffer, EXIF orientation 1..8, resampling
+    src/metadata.rs          APP1 scan, TIFF IFD walker, EXIF thumbnails
+    src/color.rs             ICC → sRGB transform (qcms), chunked cancellation
+    src/formats/mod.rs       FormatDecoder trait, registry, DecodedFrame
+    src/formats/jpeg.rs      DCT-scaled/full/preview JPEG decode
+    src/cache.rs             byte-budgeted LRU
+    src/decode.rs            priority queue, worker pool, cancellation tokens
+    src/sidecar.rs           EditStack schema, atomic persistence, writer thread
+  pica/                      desktop binary
+    src/main.rs              CLI
+    src/app.rs               winit application, input, decode orchestration, egui HUD
+    src/gpu.rs               surface/device, image pipeline, texture cache
+    src/shaders/image.wgsl   linear-light image shader
+    src/view.rs              fit / cursor-anchored zoom / pan clamp
+    src/gallery.rs           directory scan, natural sort, window ids
+    src/selftest.rs          headless GPU verification
+```
+
+The split is deliberate: `pica-core` never links a GPU or window system, so decoding,
+colour, caching, sidecars and (soon) indexing can be tested headlessly.
+
+---
+
+## 4. Data flow
+
+```mermaid
+flowchart LR
+    FS[(Filesystem)] -->|scan_directory| G[Gallery]
+    G -->|navigate| P[Prefetch window<br/>current ±2]
+    P -->|DecodeTask + AtomicBool| Q[Priority heap]
+    Q --> W[Decode workers<br/>2–6 threads]
+    W -->|DecodedFrame| C[CPU LRU<br/>512 MB]
+    C -->|upload Rgba8UnormSrgb| T[GPU texture LRU<br/>5 / 256 MB]
+    T -->|textureSample| S[WGSL linear pipeline]
+    E[EditStack] -->|uniforms| S
+    S -->|clear + draw| O[Swapchain<br/>Bgra8Unorm + explicit sRGB]
+    E -->|300 ms debounce| SW[Sidecar writer thread]
+    SW -->|tmp → fsync → rename| FS
+```
+
+A navigation step performs, in order:
+
+1. cancel every decode whose file is outside the new window;
+2. flush any dirty sidecar for the old image;
+3. load the new image's sidecar (defaults if absent);
+4. display the best already-uploaded texture (Full > ScreenFit > Preview) if present;
+5. otherwise upload the best cached CPU frame;
+6. submit missing previews for the window, then ScreenFit and FullRes for the current
+   image.
+
+Decode completions arrive through an `EventLoopProxy` user event, so the UI thread never
+blocks and the window only wakes when there is something to show.
+
+---
+
+## 5. Invariants and how they are enforced
+
+### 5.1 Cancellable, priority-ordered decode pipeline
+
+Three tiers (`DecodeLevel`):
+
+| Level | Priority | Source | Purpose |
+|---|---|---|---|
+| `Preview` | `FastPreview` (2) | EXIF thumbnail, else 1/4 DCT or 320 px fallback | level 0, immediate display |
+| `ScreenFit` | `ScreenFit` (1) | DCT-scaled to the viewport's long edge | crisp fit view |
+| `FullRes` | `BackgroundPrefetch` (0) | full decode | zoom and final quality |
+
+* `DecodeService` owns a `BinaryHeap` ordered by priority then submission order, plus a
+  worker pool (available parallelism clamped to 2–6).
+* Every `DecodeTask` carries `Arc<AtomicBool>`. Submitting a newer task for the same
+  `(file, level)` flips the older token; `cancel_except(&window_ids)` flips every token
+  outside the new window.
+* Workers check the token before decoding, after decoding, and every 64 rows during the
+  ICC transform. Results from a flipped token are dropped, never delivered to the UI.
+* **Known boundary:** `jpeg-decoder` does not expose an abort hook inside entropy decode.
+  A full-resolution decode that has already started will run to completion on its worker;
+  its result is discarded. All queued work is skipped. Scaled decodes are short enough
+  that this is not felt during navigation; future codecs (libjpeg-turbo with a progress
+  monitor, libheif) can abort mid-stream behind the same `FormatDecoder` trait.
+
+Memory caps:
+
+| Cache | Budget | Enforcement |
+|---|---|---|
+| CPU decoded frames | 512 MB, 64 entries | `ByteLru` evicts by measured buffer bytes |
+| GPU textures | 256 MB, 5 entries | `TextureCache` refreshes the current image then evicts LRU |
+| Single frame guard | 120 MP | `jpeg.rs` refuses larger decodes |
+
+The current image is protected from texture eviction unless it is the only entry left.
+
+### 5.2 Colour-managed GPU pipeline
+
+1. **Header scan** (`metadata.rs`): read APP1, parse TIFF IFD0 for orientation and IFD1
+   for the embedded thumbnail. Thumbnails are used only when their orientation agrees
+   with IFD0 — otherwise the decoder falls back to a scaled decode.
+2. **Decode** (`jpeg.rs`): `jpeg-decoder` performs DCT shrink-on-load; output is converted
+   to tightly packed RGBA8 (RGB24, L8, L16 and CMYK32 handled).
+3. **Orientation**: `ImageBuf::oriented(1..8)` maps every destination pixel to its source
+   pixel, swapping dimensions for 5–8.
+4. **ICC → sRGB**: `qcms` transforms embedded profiles to sRGB on the CPU, in row chunks
+   that observe cancellation. Missing/malformed profiles are treated as sRGB; sRGB
+   profiles are skipped to avoid needless matrix round-trips.
+5. **Upload**: `Rgba8UnormSrgb` textures, so hardware converts sRGB texels to linear on
+   sample.
+6. **Shader** (`image.wgsl`), all in linear light:
+   `UV rotate/crop → C·2^EV → contrast around 18% grey → sRGB encode`.
+7. **Output**: the swapchain is a linear `Bgra8Unorm` surface (egui's preferred format);
+   the image shader therefore encodes sRGB explicitly. When a target is already
+   `*Srgb` (headless selftest), the shader skips encoding and the hardware does it.
+
+Display-P3 **input** is correctly converted to sRGB. P3/HDR **output** (wide-gamut
+swapchain + colour-space negotiation) is future work; macOS colour-manages the sRGB
+surface today.
+
+### 5.3 Non-destructive sidecars
+
+`photo.jpg` ↔ `photo.jpg.sidecar.json`:
+
+```json
+{
+  "version": 1,
+  "rotation_quarters": 1,
+  "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+  "exposure_ev": 0.25,
+  "contrast": 1.1,
+  "updated_unix_ms": 1790000000000
+}
+```
+
+* UI changes mark the stack dirty; a 300 ms debounce schedules a write.
+* Write protocol: unique hidden temp file → `write_all` → `flush` → `sync_all` →
+  `rename(target)` → best-effort parent-directory fsync. Temp files are removed on error.
+* Writes run on one dedicated thread (`SidecarWriter`), keeping `fsync` off the render
+  thread. Navigation, focus loss and quit flush immediately.
+* Originals are never modified. Unknown JSON fields are ignored by serde; values are
+  clamped on load and before every save.
+
+### 5.4 Single-writer SQLite + hybrid sync (Phase 3a — not yet built)
+
+The design is fixed: one process, one writer thread, `mpsc` mutations,
+`journal_mode=WAL`, `synchronous=NORMAL`; `notify` events for latency plus a throttled
+`(mtime_ns, size)` sweep for dropped events. The current gallery is an in-memory list so
+Phase 1 has no database dependency at runtime. `rusqlite` and `notify` are already
+declared for the next phase.
+
+### 5.5 Chunked thumbnail store (Phase 3b — not yet built)
+
+Planned 128 MB append-only `thumb_block_XXXX.bin` packs of 256 px WebP thumbnails,
+with `(file_id, block_id, offset, length, width, height, mtime_ns, is_deleted)` rows in
+SQLite and background compaction when a block exceeds 30% dead bytes.
+
+### 5.6 Windowing pragmatism
+
+Borderless (`decorations: false`) dark window with an in-app title bar. Drag the top
+46 px strip to move the window; `Close` / `Esc` / `Cmd+Q` quit; `F11` fullscreen;
+`Cmd+M` minimises. No per-pixel transparent overlay or click-through hit-testing.
+
+---
+
+## 6. View geometry
+
+* `fit_scale = min(viewport / displayed_image)`.
+* `zoom` is a multiplier over fit; display rect is centred at `viewport_center + pan`.
+* Cursor-anchored zoom implements the handoff formula directly:
+
+  ```
+  new_origin = cursor − (cursor − old_origin) × (new_scale / old_scale)
+  ```
+
+  then pan is clamped so the image cannot be dragged away when it is larger than the
+  viewport, and is centred when smaller.
+* View geometry always uses the **logical, full-resolution, orientation-corrected image
+  dimensions** (`DecodedFrame::logical_dimensions`), never the preview texture size — this
+  keeps the zoom readout honest and makes a preview occupy exactly the same rect as the
+  eventual full-res frame.
+* Crop is applied before rotation: odd quarter turns swap the cropped width/height.
+* Unit tests cover fit, anchor invariance, limits, clamping, actual-pixel zoom, crop and
+  rotation-aware dimensions.
+
+---
+
+## 7. Threading model
+
+| Thread | Responsibility |
+|---|---|
+| winit/main | input, egui, GPU submit/present, cache bookkeeping |
+| `pica-decode-N` (2–6) | header parse, decode, orientation, ICC, result send |
+| `pica-sidecar-writer` | atomic JSON writes and fsync |
+| Phase 3 indexer/watcher | SQLite writer, filesystem sweep |
+
+No shared mutable pixel buffers cross threads; decoded frames are moved by value and then
+shared as `Arc<DecodedFrame>` through the CPU cache.
+
+---
+
+## 8. Testing and verification
+
+* `cargo test --workspace` — 62 tests: orientation matrices, TIFF/thumbnail parsing,
+  DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
+  profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
+  view maths, egui sizing behaviour, gallery sorting.
+* `pica --selftest photo.jpg` — creates a Metal/Vulkan/DX12 device, decodes, renders
+  through the real shader, and asserts:
+  * output is not black;
+  * +1.5 EV increases mean luma;
+  * 90° rotation matches the CPU coordinate map **pixel-exactly** (max diff 0);
+  * a 50% crop rendered at half size matches the source quadrant **pixel-exactly**.
+  It writes a PNG for inspection.
+* `PICA_SCREENSHOT=/path.png PICA_SMOKE_MS=3000 pica photo.jpg` — real window/event-loop
+  smoke test; captures the composed frame (offscreen if the window is occluded).
+* Measured on an M2 Max in a debug build: 2400×1600 JPEG preview ≈ 9 ms, full-res ≈ 31 ms.
+  Release builds are faster.
+
+---
+
+## 9. Deliberate decisions / limitations
+
+* **One path per launch / drag-and-drop.** No native file dialog yet; directories are
+  scanned directly. This keeps Phase 1 dependency-light.
+* **No database in Phase 1.** A directory scan is fast enough for MVP and makes the
+  viewer usable immediately; Phase 3a introduces the index without changing the UI API.
+* **Crop rect is in the sidecar and shader but has no drag handles.** Exposure, contrast
+  and rotation are fully wired.
+* **Export baker not implemented.** Sidecars remain non-destructive; there is no
+  "bake to JPEG/PNG" action yet.
+* **Display P3 output** is future work; P3 input is converted to sRGB.
+* **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
+  previews are decoded on demand rather than stored.
+* **JPEG only.** The `FormatDecoder` registry is ready for PNG/WebP/HEIF/RAW decoders.
+
+---
+
+## 10. Roadmap status
+
+| Phase | Item | Status |
+|---|---|---|
+| 1 | Borderless winit + wgpu window | done |
+| 1 | JPEG DCT scaled decode, EXIF orientation, ICC | done |
+| 1 | Cancellable priority prefetch, CPU/GPU LRU | done |
+| 1 | Keyboard nav, cursor-anchored zoom/pan | done |
+| 2 | WGSL exposure/contrast/rotation/crop | done |
+| 2 | egui adjustment UI | done (crop handles pending) |
+| 2 | Debounced atomic sidecars | done |
+| 2 | Background export baker | not started |
+| 3a | SQLite index + single writer | not started |
+| 3a | notify + reconciliation sweep | not started |
+| 3a | Virtualized thumbnail grid | not started |
+| 3b | 128 MB WebP thumbnail packs + compaction | not started |
+| 3b | HEIC/AVIF/RAW decoders | not started |
+| – | Display P3 output | not started |
