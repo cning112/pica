@@ -16,6 +16,9 @@ originals.
   keep rapid navigation responsive.
 * **Correct geometry.** EXIF orientation 1–8, fit/1:1/cursor-anchored zoom, drag-pan.
   Rotation is handled in the shader, so it is instant.
+* **Resize-aware quality.** Screen-fit copies record their decoded size; enlarging the
+  window re-plans and upgrades the texture instead of stretching an old low-resolution
+  copy.
 * **Colour management.** Embedded ICC profiles (e.g. Display P3) are converted to sRGB
   with `qcms`; adjustments run in linear light.
 * **Non-destructive edits.** Exposure, contrast and rotation are stored in a sibling

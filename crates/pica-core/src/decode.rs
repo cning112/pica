@@ -250,9 +250,11 @@ impl DecodeService {
             let mut active = self.shared.active.lock().expect("active map poisoned");
             if let Some(existing) = active.get(&key) {
                 if !existing.token.load(AtomicOrdering::Relaxed)
-                    && existing.target_max_dim == task.target_max_dim
+                    && target_at_least(existing.target_max_dim, task.target_max_dim)
                 {
-                    // Already queued or in flight with the same request.
+                    // Already queued or in flight with a request at least as
+                    // demanding as this one. Re-planning after a resize may ask
+                    // for a smaller copy; keep the larger one.
                     return;
                 }
             }
@@ -435,6 +437,16 @@ fn worker_loop(
 
 /// Removes a finished request from the active map, but only if it is still the
 /// request that this worker owns. A newer submission may have replaced it.
+/// Does a running request produce at least the pixels a new request needs?
+fn target_at_least(existing: Option<u32>, requested: Option<u32>) -> bool {
+    match (existing, requested) {
+        // `None` is full resolution.
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(existing), Some(requested)) => existing >= requested,
+    }
+}
+
 fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
     if let Ok(mut active) = shared.active.lock() {
         if active
@@ -674,6 +686,28 @@ mod tests {
             .expect("in-flight request should finish");
         assert_eq!(event.task.file_id, 6);
         assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn smaller_target_does_not_replace_a_larger_request() {
+        let (svc, _calls) = service(100);
+        let first = DecodeTask::new(9, "x.fake", DecodeLevel::ScreenFit, Some(3000));
+        let first_token = Arc::clone(&first.cancel_token);
+        svc.submit(first);
+        svc.submit(DecodeTask::new(
+            9,
+            "x.fake",
+            DecodeLevel::ScreenFit,
+            Some(1500),
+        ));
+        assert!(
+            !first_token.load(AtomicOrdering::Acquire),
+            "a larger in-flight decode already covers the smaller target"
+        );
+        let event = svc
+            .recv_timeout(Duration::from_secs(2))
+            .expect("original request should finish");
+        assert_eq!(event.task.target_max_dim, Some(3000));
     }
 
     #[test]

@@ -130,8 +130,20 @@ Three tiers (`DecodeLevel`):
   ICC transform. Results from a flipped token are dropped, never delivered to the UI.
 * **Prefetch policy** (`prefetch.rs`, pure and unit-tested): preview and screen-fit for
   the current image and all four neighbours in the ±2 window; full resolution only when
-  `zoom > fit`; cached frames/textures suppress duplicate work; current and nearest
-  neighbours are submitted first.
+  `zoom > fit`; current and nearest neighbours are submitted first.
+* **Cached quality is size-aware**, not just level-aware. Every frame/texture records its
+  decoded long edge. A screen-fit copy decoded for a 600 px window is *not* accepted for a
+  3800 px window: the planner requests a larger copy, and a same-level-but-larger result
+  replaces the texture (`is_better`).
+* **Screen-fit targets are sized to the fitted image**, not the viewport. The target is
+  0.8 × the displayed long edge (allowing up to a 1.25× GPU upscale), then quantized to
+  the actual JPEG DCT output (1/8, 1/4, 1/2, 1). This avoids a full decode for a large
+  window, and makes two viewport sizes that pick the same DCT factor produce the same
+  request target. Until a preview reveals an image's dimensions, only the preview is
+  requested; the preview's completion re-plans the screen-fit.
+* **Resize recovery.** `Resized` schedules a 150 ms settle, upgrades immediately from any
+  larger cached frame, then re-runs the planner. A 1200×840 window with a 1500 px
+  screen-fit upgrades to 3000 px after growing to 3800×2400 (verified in a real window).
 * At fit, the display level is therefore `SCREEN`, not `FULL`. Full resolution is a zoom
   action, not a per-step cost.
 * **Known boundary:** `jpeg-decoder` does not expose an abort hook inside entropy decode.
@@ -266,11 +278,12 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 78 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace` — 87 tests: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
   view maths, egui sizing behaviour, gallery sorting, bare-filename resolution,
-  edit-session isolation/debounce, prefetch policy, and decode-request coalescing.
+  edit-session isolation/debounce, prefetch policy, fit targets, size-aware quality
+  upgrades, and decode-request coalescing.
 * `pica --selftest photo.jpg` — creates a Metal/Vulkan/DX12 device, decodes, renders
   through the real shader, and asserts:
   * output is not black;
@@ -287,6 +300,8 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   prefetch, no per-step full-res and request coalescing it is ~35 ms, and 10/23 steps
   landed on an already-sharp image before the next 33 ms key. The remaining 30 fps gap
   needs the codec/colour/orientation work below.
+* Large window: at 3800×2400 physical, a 6000 px source now decodes a 3000 px screen-fit
+  (0.8× fit, quantized to 1/2) instead of the full 6000 px image.
 
 ---
 
@@ -307,9 +322,9 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
 * **Remaining perf work:** libjpeg-turbo (or `jpeg-decoder`'s NEON feature), parallel ICC
-  conversion, shader-side rotation, fit-sized decode targets, background folder scanning,
-  startup decode overlap, and a thumbnail cache. The scheduling replay still misses the
-  30 fps sharp target for 24 MP files.
+  conversion, shader-side rotation, background folder scanning, startup decode overlap,
+  and a thumbnail cache. The scheduling replay still misses the 30 fps sharp target for
+  24 MP files.
 
 ---
 

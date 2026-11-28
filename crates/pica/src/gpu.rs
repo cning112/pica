@@ -10,6 +10,8 @@ use lru::LruCache;
 use pica_core::{CropRect, DecodeLevel, DecodedFrame, ImageBuf};
 use winit::window::Window;
 
+use crate::prefetch::CachedCopy;
+
 use wgpu::util::DeviceExt;
 
 /// Dark, slightly blue backdrop for the borderless window.
@@ -485,8 +487,19 @@ impl TextureCache {
         self.cache.get(id)
     }
 
-    pub fn level(&self, id: &u64) -> Option<DecodeLevel> {
-        self.cache.peek(id).map(|t| t.level)
+    /// Quality of the uploaded texture, for resize-aware re-decoding.
+    pub fn cached_copy(&self, id: &u64) -> Option<CachedCopy> {
+        self.cache.peek(id).map(|texture| CachedCopy {
+            level: texture.level,
+            long_edge: texture.width.max(texture.height),
+        })
+    }
+
+    /// Logical (full-resolution, oriented) image dimensions for view sizing.
+    pub fn logical_dimensions(&self, id: &u64) -> Option<(u32, u32)> {
+        self.cache
+            .peek(id)
+            .map(|texture| (texture.image_width, texture.image_height))
     }
 
     /// Inserts a texture, protecting `protect` (normally the current image)

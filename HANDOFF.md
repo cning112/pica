@@ -62,14 +62,27 @@ Headless 24 MP scheduling replay (30 Hz, decode only, no GPU upload): final shar
 old policy. The 30 fps target still needs fixes 4–6 (libjpeg-turbo/NEON, parallel ICC,
 shader rotation) and fix 7 (fit-sized targets).
 
+### Resize fix + fit-sized targets (fix 7)
+
+* `CachedCopy` records the decoded long edge, not just the level. `is_better` upgrades a
+  same-level copy when the window grows; `best_frame_copy`/`texture_cache.cached_copy`
+  feed the planner.
+* Screen-fit requests are sized to the fitted image (`0.8 ×` displayed long edge) and
+  quantized to the actual DCT step (1/8, 1/4, 1/2, 1). Unknown dimensions defer
+  screen-fit until the preview arrives, avoiding a viewport-sized full decode.
+* `Resized` debounces 150 ms, upgrades immediately from a larger cached frame, then
+  re-plans. Verified in a real window: 1200×840 (texture 1500) → 3800×2400 (texture 3000).
+* Large windows no longer force a full decode: 3800×2400 from a 6000 px source targets
+  the 3000 px half decode.
+
 Remaining review items not yet done: codec speed (4/4a), parallel P3 conversion (5),
-shader rotation (6), fit-sized decode targets (7), pre-window decode (8), background
-folder scan (9), thumbnail cache for no-thumbnail/progressive files (10).
+shader rotation (6), pre-window decode (8), background folder scan (9), thumbnail cache
+for no-thumbnail/progressive files (10).
 
 ## Commands
 
 ```bash
-cargo test --workspace                 # 78 tests, no GPU required
+cargo test --workspace                 # 87 tests, no GPU required
 cargo clippy --workspace --all-targets # clean
 cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica.png
 RUST_LOG=info cargo run -p pica -- samples/gradient.jpg
