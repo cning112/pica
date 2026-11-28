@@ -21,12 +21,9 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::gallery::Gallery;
 use crate::gpu::{Gpu, ImageRenderer, TextureCache};
+use crate::prefetch;
 use crate::view::{self, ViewState};
 
-/// How many neighbours on each side stay decoded/uploaded.
-const WINDOW_RADIUS: usize = 2;
-/// Preview decode size for neighbours (physical pixels on the long edge).
-const PREVIEW_DIM: u32 = 320;
 /// Slider changes settle for this long before touching the disk.
 const SIDECAR_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_TTL: Duration = Duration::from_secs(6);
@@ -315,9 +312,9 @@ impl PicaApp {
         let Some(current) = self.gallery.current_id() else {
             return;
         };
-        let ids = self.gallery.window_ids(WINDOW_RADIUS);
+        let window = self.gallery.window_ids(prefetch::WINDOW_RADIUS);
         if let Some(decode) = &self.decode {
-            decode.cancel_except(&ids);
+            decode.cancel_except(&window);
         }
 
         let screen_max = self
@@ -327,72 +324,72 @@ impl PicaApp {
             .unwrap_or(2048)
             .max(256);
 
-        let current_full_texture = self.textures.level(&current) == Some(DecodeLevel::FullRes);
+        let plan = prefetch::plan(
+            &prefetch::PrefetchInput {
+                current,
+                window: &window,
+                zoomed: self.view.zoom > 1.001,
+                screen_max,
+                preview_dim: prefetch::PREVIEW_DIM,
+            },
+            |id| self.best_cached_level_peek(id),
+            |id| self.textures.level(&id),
+        );
 
-        let mut tasks = Vec::new();
-        let has = |frames: &ByteLru<FrameKey>, level| {
-            frames.contains(&FrameKey {
-                file_id: current,
-                level,
-            })
+        let Some(decode) = &self.decode else {
+            return;
         };
+        for job in plan {
+            if let Some(path) = self.gallery.path_at(job.file_id) {
+                decode.submit(DecodeTask::new(
+                    job.file_id,
+                    path.to_path_buf(),
+                    job.level,
+                    job.target_max_dim,
+                ));
+            }
+        }
+    }
 
-        if !current_full_texture && !has(&self.frames, DecodeLevel::ScreenFit) {
-            if let Some(path) = self.gallery.path_at(current) {
-                tasks.push(DecodeTask::new(
-                    current,
-                    path.to_path_buf(),
-                    DecodeLevel::ScreenFit,
-                    Some(screen_max),
-                ));
-            }
-        }
-        if !current_full_texture && !has(&self.frames, DecodeLevel::FullRes) {
-            if let Some(path) = self.gallery.path_at(current) {
-                tasks.push(DecodeTask::new(
-                    current,
-                    path.to_path_buf(),
-                    DecodeLevel::FullRes,
-                    None,
-                ));
-            }
-        }
-        if !self.textures.contains(&current) && !has(&self.frames, DecodeLevel::Preview) {
-            if let Some(path) = self.gallery.path_at(current) {
-                tasks.push(DecodeTask::new(
-                    current,
-                    path.to_path_buf(),
-                    DecodeLevel::Preview,
-                    Some(PREVIEW_DIM),
-                ));
-            }
-        }
+    /// Best quality already decoded for an image, without changing LRU order.
+    fn best_cached_level_peek(&self, file_id: u64) -> Option<DecodeLevel> {
+        [
+            DecodeLevel::FullRes,
+            DecodeLevel::ScreenFit,
+            DecodeLevel::Preview,
+        ]
+        .into_iter()
+        .find(|level| {
+            self.frames
+                .peek(&FrameKey {
+                    file_id,
+                    level: *level,
+                })
+                .is_some()
+        })
+    }
 
-        for id in ids {
-            if id == current {
-                continue;
-            }
-            let key = FrameKey {
-                file_id: id,
-                level: DecodeLevel::Preview,
-            };
-            if self.textures.contains(&id) || self.frames.contains(&key) {
-                continue;
-            }
-            if let Some(path) = self.gallery.path_at(id) {
-                tasks.push(DecodeTask::new(
-                    id,
-                    path.to_path_buf(),
-                    DecodeLevel::Preview,
-                    Some(PREVIEW_DIM),
-                ));
-            }
+    /// Full resolution is only worth decoding once the user zooms past fit.
+    /// The decode service coalesces repeated calls, so wheel ticks are cheap.
+    fn maybe_request_full_res(&mut self) {
+        let Some(file_id) = self.gallery.current_id() else {
+            return;
+        };
+        let frame = self.best_cached_level_peek(file_id);
+        let texture = self.textures.level(&file_id);
+        if !prefetch::needs_full_res(self.view.zoom, frame.max(texture)) {
+            return;
         }
-
+        let Some(path) = self.gallery.path_at(file_id) else {
+            return;
+        };
         if let Some(decode) = &self.decode {
-            for task in tasks {
-                decode.submit(task);
-            }
+            decode.submit(DecodeTask::new(
+                file_id,
+                path.to_path_buf(),
+                DecodeLevel::FullRes,
+                None,
+            ));
         }
     }
 
@@ -413,7 +410,10 @@ impl PicaApp {
         }
         let file_id = event.task.file_id;
         let level = event.task.level;
-        if !self.gallery.neighbours_in_window(file_id, WINDOW_RADIUS) {
+        if !self
+            .gallery
+            .neighbours_in_window(file_id, prefetch::WINDOW_RADIUS)
+        {
             return;
         }
 
@@ -430,7 +430,14 @@ impl PicaApp {
                         .map(|display| level > display.level)
                         .unwrap_or(true)
                 } else {
-                    level == DecodeLevel::Preview && self.textures.level(&file_id).is_none()
+                    // Neighbours may be warm at screen-fit quality too. Never
+                    // upload a neighbour's full-res texture: only the current
+                    // image earns that memory.
+                    level != DecodeLevel::FullRes
+                        && self
+                            .textures
+                            .level(&file_id)
+                            .is_none_or(|existing| level > existing)
                 };
 
                 if should_upload {
@@ -1023,6 +1030,7 @@ impl PicaApp {
                     "1" => {
                         if let Some(dims) = self.display_dimensions() {
                             self.view.zoom_actual_pixels(self.viewport(), dims);
+                            self.maybe_request_full_res();
                             self.request_redraw();
                         }
                     }
@@ -1060,6 +1068,7 @@ impl PicaApp {
                     "+" | "=" => {
                         if let Some(dims) = self.display_dimensions() {
                             self.view.zoom_center(self.viewport(), dims, 1.25);
+                            self.maybe_request_full_res();
                             self.request_redraw();
                         }
                     }
@@ -1209,6 +1218,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                                         self.view.reset();
                                     } else {
                                         self.view.zoom_at(self.viewport(), dims, position, 2.5);
+                                        self.maybe_request_full_res();
                                     }
                                     window.request_redraw();
                                 }
@@ -1233,7 +1243,11 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                 let viewport = self.viewport();
                 let changed = match delta {
                     MouseScrollDelta::LineDelta(_, y) => {
-                        self.view.zoom_at(viewport, dims, cursor, (y * 0.16).exp())
+                        let changed = self.view.zoom_at(viewport, dims, cursor, (y * 0.16).exp());
+                        if changed {
+                            self.maybe_request_full_res();
+                        }
+                        changed
                     }
                     MouseScrollDelta::PixelDelta(position) => {
                         self.view.pan_by(
@@ -1256,6 +1270,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                     let cursor = self.cursor.unwrap_or_else(|| self.viewport().center());
                     let factor = (1.0 + delta as f32).clamp(0.5, 2.0);
                     if self.view.zoom_at(self.viewport(), dims, cursor, factor) {
+                        self.maybe_request_full_res();
                         window.request_redraw();
                     }
                 }

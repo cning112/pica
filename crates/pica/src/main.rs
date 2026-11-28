@@ -10,6 +10,7 @@
 mod app;
 mod gallery;
 mod gpu;
+mod prefetch;
 mod selftest;
 mod view;
 

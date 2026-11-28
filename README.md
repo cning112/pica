@@ -9,10 +9,11 @@ originals.
 ## What it does today
 
 * **Instant folder browsing.** Open an image or a directory; arrow through it at speed.
-  Previews for the current image ±2 are decoded and uploaded before you get there.
+  Previews and screen-fit frames for the current image ±2 are decoded and uploaded before
+  you get there; full resolution is only fetched when you zoom past fit.
 * **Fast JPEG pipeline.** EXIF thumbnails for the first frame, DCT shrink-on-load for the
-  screen-fit image, full resolution when idle or zoomed. Cancellation tokens keep rapid
-  navigation responsive.
+  screen-fit image, full resolution on zoom. Cancellation tokens and request coalescing
+  keep rapid navigation responsive.
 * **Correct geometry.** EXIF orientation 1–8, fit/1:1/cursor-anchored zoom, drag-pan.
   Rotation is handled in the shader, so it is instant.
 * **Colour management.** Embedded ICC profiles (e.g. Display P3) are converted to sRGB

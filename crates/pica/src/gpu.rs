@@ -489,10 +489,6 @@ impl TextureCache {
         self.cache.peek(id).map(|t| t.level)
     }
 
-    pub fn contains(&self, id: &u64) -> bool {
-        self.cache.contains(id)
-    }
-
     /// Inserts a texture, protecting `protect` (normally the current image)
     /// from eviction unless it is the only entry left.
     pub fn insert(&mut self, id: u64, texture: CachedTexture, protect: Option<u64>) {

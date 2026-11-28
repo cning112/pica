@@ -22,7 +22,8 @@ What works:
 
 * borderless dark window, drag the top strip to move, `Close`/`Esc` to quit;
 * folder scan with natural sorting, keyboard navigation, drag-and-drop of a file/folder;
-* three-tier decode queue with priority and cancellation;
+* three-tier decode queue with priority, cancellation and request coalescing;
+* ±2 screen-fit/preview prefetch, with full resolution requested only on zoom;
 * EXIF orientation, EXIF thumbnails, DCT shrink-on-load;
 * ICC → sRGB (qcms), verified against a real Display P3 profile;
 * CPU 512 MB / 64-entry and GPU 256 MB / 5-entry LRUs;
@@ -45,10 +46,30 @@ virtual thumbnail grid, thumbnail pack store, HEIC/RAW decoders, Display P3 outp
   splitting the parent, so a bare relative filename resolves against the current
   directory while symlinks still stay in their own directory.
 
+## Recent performance work (review fixes 1–3)
+
+* **Prefetch screen-fit for the whole ±2 window**, not just previews. `prefetch.rs` is a
+  pure policy module; `PrefetchInput` + cache-level closures make it testable without a
+  window. Current and nearest neighbours are submitted first.
+* **Full resolution only when zoomed past fit.** At fit, the display level is `SCREEN`.
+  Zoom/pinch/double-click/1:1 call `maybe_request_full_res`; the predicate is unit-tested.
+* **Decode requests coalesce.** Re-planning no longer cancels an identical queued or
+  in-flight request; only a genuinely different target size replaces it. This is what
+  makes per-step re-planning safe.
+
+Headless 24 MP scheduling replay (30 Hz, decode only, no GPU upload): final sharp image
+~35 ms, 10/23 steps already sharp before the next key, versus ~115 ms and 0/23 with the
+old policy. The 30 fps target still needs fixes 4–6 (libjpeg-turbo/NEON, parallel ICC,
+shader rotation) and fix 7 (fit-sized targets).
+
+Remaining review items not yet done: codec speed (4/4a), parallel P3 conversion (5),
+shader rotation (6), fit-sized decode targets (7), pre-window decode (8), background
+folder scan (9), thumbnail cache for no-thumbnail/progressive files (10).
+
 ## Commands
 
 ```bash
-cargo test --workspace                 # 69 tests, no GPU required
+cargo test --workspace                 # 78 tests, no GPU required
 cargo clippy --workspace --all-targets # clean
 cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica.png
 RUST_LOG=info cargo run -p pica -- samples/gradient.jpg
@@ -126,11 +147,33 @@ Phase 3b after that: `image`-crate decoders for PNG/WebP/TIFF, `libheif-rs` for 
 `rawloader` for RAW embedded previews. Add them through `DecoderRegistry::register`
 without touching the app.
 
+## Future: macOS Photos as a read-only source (Phase 3b)
+
+The recommended path is a **PhotoKit bridge**, not direct `Photos.sqlite` access. It gets
+the standard Photos permission prompt, resolves iCloud "Optimize Mac Storage" assets via
+`PHImageManager`, and survives schema changes. Direct SQLite access would require Full Disk
+Access, breaks on schema revisions, and cannot fetch cloud-only originals.
+
+When this is picked up:
+
+* Introduce a `MediaSource` / `AssetLocation { FilePath, PhotoKit(uuid) }` seam so the
+  decode queue and WGSL renderer stay unchanged.
+* Never write sidecars inside `.photoslibrary`; use
+  `~/Library/Application Support/Pica/sidecars/<asset_uuid>.sidecar.json`.
+* Filter the query to image UTTIs and drop companion `.mov` rows for Live Photos; retain
+  the media-group UUID for pairing.
+* Show a cloud badge for assets with no local original; fetch on demand through PhotoKit.
+* Keep it behind `#[cfg(target_os = "macos")]` and an optional feature so Windows/Linux
+  and the current folder viewer build without Apple frameworks.
+
+Do this after Phase 3a (filesystem index + gallery); the current `Gallery`/decoder API is
+deliberately asset-oriented enough to extend later.
+
 ## Other valuable follow-ups
 
-* **Presenter for "show the current image"** (review candidate 2): move the ±2 prefetch,
-  frame/texture cache policy and display-level selection behind one interface. Do this
-  after the edit session; it is the next largest untested seam.
+* **Presenter for "show the current image"** (review candidate 2): the prefetch *policy*
+  now lives in `prefetch.rs`, but frame/texture cache policy and display-level selection
+  still live in `app.rs`. Moving those behind one interface is the next large seam.
 * Crop drag handles (the shader and sidecar already support normalized crop).
 * Export baker: render the edit stack on the GPU into an offscreen texture and encode
   PNG/JPEG; keep originals untouched.

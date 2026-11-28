@@ -150,10 +150,19 @@ struct QueueState {
 
 type TaskKey = (u64, DecodeLevel);
 
+/// The live request for a `(file, level)` slot.
+///
+/// The token lets navigation cancel it; the target size lets a genuine change
+/// (e.g. a resize) replace it while an identical request is coalesced.
+struct ActiveRequest {
+    token: Arc<AtomicBool>,
+    target_max_dim: Option<u32>,
+}
+
 struct Shared {
     state: Mutex<QueueState>,
     cv: Condvar,
-    tokens: Mutex<HashMap<TaskKey, Arc<AtomicBool>>>,
+    active: Mutex<HashMap<TaskKey, ActiveRequest>>,
 }
 
 impl Shared {
@@ -161,7 +170,7 @@ impl Shared {
         Self {
             state: Mutex::new(QueueState::default()),
             cv: Condvar::new(),
-            tokens: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -217,19 +226,46 @@ impl DecodeService {
         self.worker_count
     }
 
-    /// Enqueues a job. If another job exists for the same `(file, level)`, its
-    /// token is cancelled first so stale work cannot win.
+    /// Enqueues a job.
+    ///
+    /// If an identical request (same file, level and target size) is already
+    /// queued or decoding, this is a no-op: restarting it would throw away
+    /// useful work — and with a non-abortable full-res decode, do so again and
+    /// again during key-repeat navigation. A request with a different target
+    /// size (e.g. after a window resize) replaces and cancels the old one.
     pub fn submit(&self, task: DecodeTask) {
         if task.is_cancelled() {
             return;
         }
 
+        {
+            let state = self.shared.state.lock().expect("queue poisoned");
+            if state.stop {
+                return;
+            }
+        }
+
         let key = (task.file_id, task.level);
         {
-            let mut tokens = self.shared.tokens.lock().expect("token map poisoned");
-            if let Some(previous) = tokens.insert(key, Arc::clone(&task.cancel_token)) {
-                if !Arc::ptr_eq(&previous, &task.cancel_token) {
-                    previous.store(true, AtomicOrdering::Release);
+            let mut active = self.shared.active.lock().expect("active map poisoned");
+            if let Some(existing) = active.get(&key) {
+                if !existing.token.load(AtomicOrdering::Relaxed)
+                    && existing.target_max_dim == task.target_max_dim
+                {
+                    // Already queued or in flight with the same request.
+                    return;
+                }
+            }
+            let previous = active.insert(
+                key,
+                ActiveRequest {
+                    token: Arc::clone(&task.cancel_token),
+                    target_max_dim: task.target_max_dim,
+                },
+            );
+            if let Some(previous) = previous {
+                if !Arc::ptr_eq(&previous.token, &task.cancel_token) {
+                    previous.token.store(true, AtomicOrdering::Release);
                 }
             }
         }
@@ -247,10 +283,10 @@ impl DecodeService {
 
     /// Cancels and forgets every queued job for one file.
     pub fn cancel_file(&self, file_id: u64) {
-        let mut tokens = self.shared.tokens.lock().expect("token map poisoned");
-        tokens.retain(|(id, _), token| {
+        let mut active = self.shared.active.lock().expect("active map poisoned");
+        active.retain(|(id, _), request| {
             if *id == file_id {
-                token.store(true, AtomicOrdering::Release);
+                request.token.store(true, AtomicOrdering::Release);
                 false
             } else {
                 true
@@ -262,12 +298,12 @@ impl DecodeService {
     /// transition that makes rapid navigation responsive.
     pub fn cancel_except(&self, keep: &[u64]) {
         let keep: HashSet<u64> = keep.iter().copied().collect();
-        let mut tokens = self.shared.tokens.lock().expect("token map poisoned");
-        tokens.retain(|(file_id, _), token| {
+        let mut active = self.shared.active.lock().expect("active map poisoned");
+        active.retain(|(file_id, _), request| {
             if keep.contains(file_id) {
                 true
             } else {
-                token.store(true, AtomicOrdering::Release);
+                request.token.store(true, AtomicOrdering::Release);
                 false
             }
         });
@@ -275,11 +311,11 @@ impl DecodeService {
 
     /// Cancels everything and drops the pending queue.
     pub fn cancel_all(&self) {
-        let mut tokens = self.shared.tokens.lock().expect("token map poisoned");
-        for token in tokens.values() {
-            token.store(true, AtomicOrdering::Release);
+        let mut active = self.shared.active.lock().expect("active map poisoned");
+        for request in active.values() {
+            request.token.store(true, AtomicOrdering::Release);
         }
-        tokens.clear();
+        active.clear();
         let mut state = self.shared.state.lock().expect("queue poisoned");
         state.heap.clear();
     }
@@ -313,6 +349,12 @@ impl DecodeService {
             let mut state = self.shared.state.lock().expect("queue poisoned");
             state.stop = true;
             state.heap.clear();
+        }
+        if let Ok(mut active) = self.shared.active.lock() {
+            for request in active.values() {
+                request.token.store(true, AtomicOrdering::Release);
+            }
+            active.clear();
         }
         self.shared.cv.notify_all();
         for handle in self.workers.drain(..) {
@@ -351,7 +393,11 @@ fn worker_loop(
             }
         };
 
+        let key = (queued.task.file_id, queued.task.level);
+        let token = Arc::clone(&queued.task.cancel_token);
+
         if queued.task.is_cancelled() {
+            retire(&shared, key, &token);
             continue;
         }
 
@@ -361,10 +407,12 @@ fn worker_loop(
 
         // The result may have become stale while it was being computed.
         if queued.task.is_cancelled() {
+            retire(&shared, key, &token);
             continue;
         }
         if let Err(error) = &result {
             if error.is_cancelled() {
+                retire(&shared, key, &token);
                 continue;
             }
         }
@@ -377,9 +425,24 @@ fn worker_loop(
             })
             .is_err()
         {
+            retire(&shared, key, &token);
             return;
         }
+        retire(&shared, key, &token);
         wake();
+    }
+}
+
+/// Removes a finished request from the active map, but only if it is still the
+/// request that this worker owns. A newer submission may have replaced it.
+fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
+    if let Ok(mut active) = shared.active.lock() {
+        if active
+            .get(&key)
+            .is_some_and(|request| Arc::ptr_eq(&request.token, token))
+        {
+            active.remove(&key);
+        }
     }
 }
 
@@ -413,14 +476,19 @@ mod tests {
     use crate::formats::{FormatDecoder, Probe};
     use crate::image_buf::ImageBuf;
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::Duration;
 
     struct FakeDecoder {
         delay: Duration,
+        calls: Arc<AtomicUsize>,
     }
 
     impl FakeDecoder {
+        fn count(&self) {
+            self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+
         fn frame() -> DecodedFrame {
             let img = ImageBuf::from_rgba8(1, 1, vec![255, 0, 0, 255]).unwrap();
             DecodedFrame {
@@ -458,6 +526,7 @@ mod tests {
             _path: &Path,
             _cancel: &AtomicBool,
         ) -> Result<Option<DecodedFrame>> {
+            self.count();
             thread::sleep(self.delay);
             Ok(Some(Self::frame()))
         }
@@ -467,21 +536,28 @@ mod tests {
             _max_dim: u32,
             _cancel: &AtomicBool,
         ) -> Result<DecodedFrame> {
+            self.count();
             thread::sleep(self.delay);
             Ok(Self::frame())
         }
         fn decode_full(&self, _path: &Path, _cancel: &AtomicBool) -> Result<DecodedFrame> {
+            self.count();
             thread::sleep(self.delay);
             Ok(Self::frame())
         }
     }
 
-    fn service(delay_ms: u64) -> DecodeService {
+    fn service(delay_ms: u64) -> (DecodeService, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
         let mut registry = DecoderRegistry::new_default();
         registry.register(Box::new(FakeDecoder {
             delay: Duration::from_millis(delay_ms),
+            calls: Arc::clone(&calls),
         }));
-        DecodeService::new(Arc::new(registry), Some(2), Arc::new(|| {}))
+        (
+            DecodeService::new(Arc::new(registry), Some(2), Arc::new(|| {})),
+            calls,
+        )
     }
 
     #[test]
@@ -513,7 +589,7 @@ mod tests {
 
     #[test]
     fn decodes_and_reports_events() {
-        let svc = service(0);
+        let (svc, _calls) = service(0);
         svc.submit(DecodeTask::new(
             1,
             "a.fake",
@@ -530,7 +606,7 @@ mod tests {
 
     #[test]
     fn cancellation_after_submit_suppresses_result() {
-        let svc = service(80);
+        let (svc, _calls) = service(80);
         let task = DecodeTask::new(7, "slow.fake", DecodeLevel::FullRes, None);
         let token = Arc::clone(&task.cancel_token);
         svc.submit(task);
@@ -543,7 +619,7 @@ mod tests {
 
     #[test]
     fn cancel_except_keeps_only_window_files() {
-        let svc = service(60);
+        let (svc, _calls) = service(60);
         let t1 = DecodeTask::new(1, "keep.fake", DecodeLevel::Preview, Some(64));
         let t2 = DecodeTask::new(2, "drop.fake", DecodeLevel::Preview, Some(64));
         let tok2 = Arc::clone(&t2.cancel_token);
@@ -559,13 +635,63 @@ mod tests {
     }
 
     #[test]
-    fn submitting_same_level_cancels_previous_token() {
-        let svc = service(0);
+    fn identical_request_is_coalesced_not_restarted() {
+        let (svc, calls) = service(40);
         let first = DecodeTask::new(5, "x.fake", DecodeLevel::Preview, Some(64));
         let first_token = Arc::clone(&first.cancel_token);
         svc.submit(first);
-        let second = DecodeTask::new(5, "x.fake", DecodeLevel::Preview, Some(128));
-        svc.submit(second);
+        svc.submit(DecodeTask::new(5, "x.fake", DecodeLevel::Preview, Some(64)));
+
+        assert!(
+            !first_token.load(AtomicOrdering::Acquire),
+            "an identical queued request must not be cancelled"
+        );
+        let event = svc
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coalesced request should still decode");
+        assert_eq!(event.task.file_id, 5);
+        assert!(svc.recv_timeout(Duration::from_millis(200)).is_none());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn in_flight_request_is_not_restarted() {
+        let (svc, calls) = service(150);
+        let first = DecodeTask::new(6, "slow.fake", DecodeLevel::ScreenFit, Some(64));
+        let first_token = Arc::clone(&first.cancel_token);
+        svc.submit(first);
+        thread::sleep(Duration::from_millis(30)); // let a worker pick it up
+        svc.submit(DecodeTask::new(
+            6,
+            "slow.fake",
+            DecodeLevel::ScreenFit,
+            Some(64),
+        ));
+
+        assert!(!first_token.load(AtomicOrdering::Acquire));
+        let event = svc
+            .recv_timeout(Duration::from_secs(2))
+            .expect("in-flight request should finish");
+        assert_eq!(event.task.file_id, 6);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn changed_target_replaces_the_running_request() {
+        let (svc, _calls) = service(100);
+        let first = DecodeTask::new(8, "x.fake", DecodeLevel::ScreenFit, Some(64));
+        let first_token = Arc::clone(&first.cancel_token);
+        svc.submit(first);
+        svc.submit(DecodeTask::new(
+            8,
+            "x.fake",
+            DecodeLevel::ScreenFit,
+            Some(128),
+        ));
         assert!(first_token.load(AtomicOrdering::Acquire));
+        let event = svc
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replacement should decode");
+        assert_eq!(event.task.target_max_dim, Some(128));
     }
 }

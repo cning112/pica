@@ -65,6 +65,7 @@ crates/
     src/shaders/image.wgsl   linear-light image shader
     src/view.rs              fit / cursor-anchored zoom / pan clamp
     src/gallery.rs           directory scan, natural sort, window ids
+    src/prefetch.rs          pure prefetch policy (what/which/quality)
     src/selftest.rs          headless GPU verification
 ```
 
@@ -115,15 +116,24 @@ Three tiers (`DecodeLevel`):
 |---|---|---|---|
 | `Preview` | `FastPreview` (2) | EXIF thumbnail, else 1/4 DCT or 320 px fallback | level 0, immediate display |
 | `ScreenFit` | `ScreenFit` (1) | DCT-scaled to the viewport's long edge | crisp fit view |
-| `FullRes` | `BackgroundPrefetch` (0) | full decode | zoom and final quality |
+| `FullRes` | `BackgroundPrefetch` (0) | full decode | requested only when zoomed past fit |
 
 * `DecodeService` owns a `BinaryHeap` ordered by priority then submission order, plus a
   worker pool (available parallelism clamped to 2–6).
-* Every `DecodeTask` carries `Arc<AtomicBool>`. Submitting a newer task for the same
-  `(file, level)` flips the older token; `cancel_except(&window_ids)` flips every token
-  outside the new window.
+* Every `DecodeTask` carries `Arc<AtomicBool>`; `cancel_except(&window_ids)` flips every
+  token outside the new window.
+* Identical submissions — same `(file, level, target_max_dim)` — are **coalesced**: a task
+  already queued or in flight is not restarted. A different target size (e.g. after a
+  resize) replaces and cancels the old request. This is what lets the prefetcher re-plan
+  on every step without throwing away a 100 ms screen-fit decode.
 * Workers check the token before decoding, after decoding, and every 64 rows during the
   ICC transform. Results from a flipped token are dropped, never delivered to the UI.
+* **Prefetch policy** (`prefetch.rs`, pure and unit-tested): preview and screen-fit for
+  the current image and all four neighbours in the ±2 window; full resolution only when
+  `zoom > fit`; cached frames/textures suppress duplicate work; current and nearest
+  neighbours are submitted first.
+* At fit, the display level is therefore `SCREEN`, not `FULL`. Full resolution is a zoom
+  action, not a per-step cost.
 * **Known boundary:** `jpeg-decoder` does not expose an abort hook inside entropy decode.
   A full-resolution decode that has already started will run to completion on its worker;
   its result is discarded. All queued work is skipped. Scaled decodes are short enough
@@ -139,6 +149,8 @@ Memory caps:
 | Single frame guard | 120 MP | `jpeg.rs` refuses larger decodes |
 
 The current image is protected from texture eviction unless it is the only entry left.
+The five-entry GPU budget deliberately matches the five screen-fit textures (current plus
+the ±2 window), so a step lands on an already-uploaded sharp texture.
 
 ### 5.2 Colour-managed GPU pipeline
 
@@ -254,11 +266,11 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 69 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace` — 78 tests: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
-  view maths, egui sizing behaviour, gallery sorting, bare-filename resolution, and
-  edit-session isolation/debounce.
+  view maths, egui sizing behaviour, gallery sorting, bare-filename resolution,
+  edit-session isolation/debounce, prefetch policy, and decode-request coalescing.
 * `pica --selftest photo.jpg` — creates a Metal/Vulkan/DX12 device, decodes, renders
   through the real shader, and asserts:
   * output is not black;
@@ -270,6 +282,11 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   smoke test; captures the composed frame (offscreen if the window is occluded).
 * Measured on an M2 Max in a debug build: 2400×1600 JPEG preview ≈ 9 ms, full-res ≈ 31 ms.
   Release builds are faster.
+* Scheduling replay (24 MP JPEG set, 30 Hz key-repeat, release, decode only — no GPU
+  upload): with the old policy the final image sharpened in ~115 ms; with ±2 screen-fit
+  prefetch, no per-step full-res and request coalescing it is ~35 ms, and 10/23 steps
+  landed on an already-sharp image before the next 33 ms key. The remaining 30 fps gap
+  needs the codec/colour/orientation work below.
 
 ---
 
@@ -287,6 +304,12 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 * **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
   previews are decoded on demand rather than stored.
 * **JPEG only.** The `FormatDecoder` registry is ready for PNG/WebP/HEIF/RAW decoders.
+* **Full resolution is a zoom action.** Pica does not decode every step at full size; the
+  fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
+* **Remaining perf work:** libjpeg-turbo (or `jpeg-decoder`'s NEON feature), parallel ICC
+  conversion, shader-side rotation, fit-sized decode targets, background folder scanning,
+  startup decode overlap, and a thumbnail cache. The scheduling replay still misses the
+  30 fps sharp target for 24 MP files.
 
 ---
 
@@ -307,4 +330,5 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 | 3a | Virtualized thumbnail grid | not started |
 | 3b | 128 MB WebP thumbnail packs + compaction | not started |
 | 3b | HEIC/AVIF/RAW decoders | not started |
+| 3b | macOS Photos (PhotoKit, read-only source) | not started |
 | – | Display P3 output | not started |
