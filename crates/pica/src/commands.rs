@@ -35,6 +35,8 @@ pub enum Command {
     /// Destroys the graphics device, to try recovering from it. No key does
     /// this; smoke scripts name it.
     LoseGraphics,
+    /// Acts as if graphics memory had run out, to try recovering from it.
+    FillGraphics,
 }
 
 impl Command {
@@ -72,6 +74,7 @@ impl Command {
             Minimize,
             Quit,
             LoseGraphics,
+            FillGraphics,
         ];
         let wanted = name.trim().replace('-', "");
         ALL.iter()

@@ -103,6 +103,8 @@ pub enum UserEvent {
     GraphicsLost(u64),
     /// A graphics operation failed.
     GraphicsError(String),
+    /// The graphics device of this generation ran out of memory.
+    GraphicsFull(u64),
 }
 
 /// The folder being opened or shown.
@@ -369,6 +371,10 @@ impl PicaApp {
                     tracing::warn!(message, "graphics device lost");
                     UserEvent::GraphicsLost(generation)
                 }
+                Trouble::Full => {
+                    tracing::error!("out of graphics memory");
+                    UserEvent::GraphicsFull(generation)
+                }
                 Trouble::Error(message) => {
                     tracing::error!(message, "graphics error");
                     UserEvent::GraphicsError(message)
@@ -445,6 +451,29 @@ impl PicaApp {
                 event_loop.exit();
             }
         }
+    }
+
+    /// Drops every texture and gives up on the size of the current photo that
+    /// did not fit, so that a smaller one is shown instead.
+    fn free_graphics_memory(&mut self) {
+        let shown = self.display.map(|display| display.level);
+        self.textures.clear();
+        self.display = None;
+        let reason = "there is not enough graphics memory";
+        if let Some(id) = self.gallery.current_id() {
+            let level = match shown {
+                Some(DecodeLevel::FullRes) => DecodeLevel::FullRes,
+                _ => DecodeLevel::ScreenFit,
+            };
+            self.failures.record(id, level, reason.to_string());
+            self.frames.remove(&FrameKey { file_id: id, level });
+            if level == DecodeLevel::FullRes {
+                self.show_error(format!("Cannot show this photo at full size: {reason}"));
+            }
+        }
+        self.ensure_display();
+        self.request_prefetch();
+        self.request_redraw();
     }
 
     // ------------------------------------------------------------------
@@ -732,6 +761,10 @@ impl PicaApp {
             DecodeLevel::ScreenFit,
             DecodeLevel::Preview,
         ] {
+            // A size that failed, on the GPU too, is not offered again.
+            if self.failures.blocks(file_id, level) {
+                continue;
+            }
             if let Some(frame) = self.frames.get(&FrameKey { file_id, level }) {
                 return Some((level, frame));
             }
@@ -1836,6 +1869,11 @@ impl PicaApp {
             }
             Command::Escape if self.fullscreen => self.set_fullscreen(false),
             Command::Escape | Command::Quit => self.quit = true,
+            Command::FillGraphics => {
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::GraphicsFull(self.graphics_generation));
+            }
             Command::LoseGraphics => {
                 if let Some(gpu) = &self.gpu {
                     gpu.device.destroy();
@@ -2014,6 +2052,11 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             UserEvent::GraphicsLost(generation) => {
                 if generation == self.graphics_generation && !self.quit {
                     self.rebuild_graphics(event_loop, 0);
+                }
+            }
+            UserEvent::GraphicsFull(generation) => {
+                if generation == self.graphics_generation {
+                    self.free_graphics_memory();
                 }
             }
             UserEvent::GraphicsError(message) => {

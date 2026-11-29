@@ -27,6 +27,8 @@ pub const BACKDROP: wgpu::Color = wgpu::Color {
 pub enum Trouble {
     /// The device is gone, with everything made from it (ADR-0024).
     Lost(String),
+    /// There was not enough graphics memory for something.
+    Full,
     /// Something it was asked to do failed.
     Error(String),
 }
@@ -90,7 +92,10 @@ impl Gpu {
         });
         // The default handler ends the process.
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            report(Trouble::Error(error.to_string()));
+            report(match error {
+                wgpu::Error::OutOfMemory { .. } => Trouble::Full,
+                other => Trouble::Error(other.to_string()),
+            });
         }));
 
         let size = window.inner_size();
