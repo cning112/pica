@@ -5,9 +5,9 @@ This file is the practical state-of-the-world for whoever continues the work.
 
 ## Where things stand
 
-Pica is a usable viewer with basic non-destructive editing and export. It has been run
-only on macOS (Apple Silicon). Design decisions are recorded in `docs/adr/`; write the
-ADR before implementing a new one.
+Pica is a usable viewer with basic non-destructive editing and export. Real windows have
+been tried only on macOS (Apple Silicon). Design decisions are recorded in `docs/adr/`;
+write the ADR before implementing a new one.
 
 ```bash
 cargo run --release -p pica -- samples/gradient.jpg
@@ -35,20 +35,12 @@ What works:
 * export to a new JPEG/PNG with edits applied and EXIF carried over;
 * headless GPU self-test: rotation and crop pixel-exact, export matching the shader.
 
-## Continuous integration is not on GitHub yet
+## Continuous integration
 
-The workflow (ADR-0002) is committed on the local branch `ci`, one commit ahead of
-`production-readiness`. GitHub rejects workflow files pushed with a token that lacks the
-`workflow` scope. To publish it:
-
-```bash
-gh auth refresh -h github.com -s workflow
-git push origin ci
-```
-
-Its Linux steps, including the self-test on Mesa's software Vulkan driver, passed in a
-local container, and a MinGW cross-check of the Windows build passed Clippy. Native
-Windows and macOS runners have not run it.
+`.github/workflows/ci.yml` (ADR-0002) runs on pull requests, pushes to `main`, weekly and
+on manual dispatch: format, Clippy and tests on macOS, Linux and Windows; the GPU
+self-test on macOS, and on Linux with Mesa's software Vulkan driver; a check with the
+minimum Rust version; and `cargo audit`. No job opens a real window.
 
 ## Measured performance
 
@@ -133,7 +125,8 @@ If `~/.cargo` is not writable (sandboxed agent), build with
 
 In suggested order.
 
-1. **Publish CI** (above) and fix whatever the native runners find.
+1. **Real windows on Windows and Linux.** CI runs the tests there but has never shown a
+   window on either.
 2. **Installable builds.** A macOS app bundle, release archives for all three platforms,
    and an icon. Signing and notarisation need an Apple developer certificate. A bundle
    also needs a native open dialog, and "Open With" from Finder needs an open-file event
