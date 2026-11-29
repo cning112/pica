@@ -15,6 +15,7 @@ kamadak-exif.workspace = true
 lru.workspace = true
 notify.workspace = true
 qcms.workspace = true
+rayon.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
