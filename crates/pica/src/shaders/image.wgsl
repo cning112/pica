@@ -16,9 +16,18 @@ struct Uniforms {
     params: vec4<f32>,
 };
 
+// One texture of an image that may be split between several.
+struct Tile {
+    // Image coordinates this tile draws: min x, min y, max x, max y.
+    owned: vec4<f32>,
+    // Image coordinates of the texture's origin, and the scale to its own.
+    place: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var image_tex: texture_2d<f32>;
 @group(0) @binding(2) var image_sampler: sampler;
+@group(0) @binding(3) var<uniform> tile: Tile;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -61,7 +70,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     uv = u.crop.xy + uv * u.crop.zw;
     uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let texel = textureSample(image_tex, image_sampler, uv);
+    if (any(uv < tile.owned.xy) || any(uv >= tile.owned.zw)) {
+        discard;
+    }
+    // There are no mip levels; sampling level 0 needs no derivatives.
+    let texel = textureSampleLevel(
+        image_tex,
+        image_sampler,
+        (uv - tile.place.xy) * tile.place.zw,
+        0.0,
+    );
 
     // Linear-light exposure, then a contrast curve pivoted on 18% grey.
     var rgb = max(texel.rgb, vec3<f32>(0.0));

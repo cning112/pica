@@ -146,8 +146,7 @@ journey it describes. Notes for what is left:
   still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
   records the trade-off).
 * **Crop handles.** Data model, shader, sizing and export already support crop.
-* **GPU robustness.** Device loss and out-of-memory are not handled; the device is
-  created with default limits, so images wider than 8192 px are downscaled for upload.
+* **GPU robustness.** Device loss and out-of-memory are not handled.
 * **Library** (Phase 3a, below).
 * **Memory.** Several very large non-JPEG files decode at full size concurrently, so
   peak memory can reach gigabytes.
@@ -202,5 +201,6 @@ cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica-selftest.pn
 PICA_SMOKE_MS=2500 PICA_SCREENSHOT=/tmp/pica-ui.png cargo run -p pica -- samples/gradient.jpg
 ```
 
-The selftest must report 0 maximum channel difference for rotation and crop, and the
+The selftest must report 0 maximum channel difference for rotation and crop (and at most 2
+for the tiled rendering), and the
 screenshot must show the title bar, image, hint and adjustment panel without ghosting.

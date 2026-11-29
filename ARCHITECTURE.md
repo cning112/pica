@@ -210,7 +210,8 @@ prefetch window, so a step lands on an already-uploaded sharp texture.
    that observe cancellation. Missing/malformed profiles are treated as sRGB; sRGB
    profiles are skipped to avoid needless matrix round-trips.
 5. **Upload**: `Rgba8UnormSrgb` textures, so hardware converts sRGB texels to linear on
-   sample.
+   sample. An image larger than one texture is split into tiles with a one-pixel border
+   ([ADR-0023](docs/adr/0023-large-images-are-drawn-in-tiles.md)).
 6. **Shader** (`image.wgsl`), all in linear light:
    `UV rotate/crop → C·2^EV → contrast around 18% grey → sRGB encode`.
 7. **Output**: the swapchain is a linear `Bgra8Unorm` surface (egui's preferred format);
