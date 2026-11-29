@@ -1,5 +1,7 @@
 # Pica
 
+[![CI](https://github.com/cning112/pica/actions/workflows/ci.yml/badge.svg)](https://github.com/cning112/pica/actions/workflows/ci.yml)
+
 A fast, colour-managed desktop photo viewer for local folders, written in Rust.
 
 Pica is a clean-room take on the workflow of Google's Picasa: point it at a folder and
