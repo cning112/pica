@@ -7,5 +7,7 @@
 
 mod bitmap;
 pub mod imageio;
+mod photos;
 
 pub use imageio::ImageIoFormat;
+pub use photos::PhotoKitLibrary;

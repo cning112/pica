@@ -59,6 +59,8 @@ crates/
     src/formats/mod.rs       FormatDecoder trait, registry, DecodedFrame
     src/formats/jpeg.rs      DCT-scaled/full/preview JPEG decode
     src/formats/raster.rs    PNG, GIF, WebP, BMP, TIFF via `image`
+    src/photo.rs             a photo: a file or a library item
+    src/library.rs           PhotoLibrary trait
     src/cache.rs             byte-budgeted LRU
     src/decode.rs            priority queue, worker pool, cancellation tokens
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
@@ -68,6 +70,7 @@ crates/
   pica-apple/                macOS frameworks behind safe interfaces
     src/imageio.rs           HEIC through ImageIO
     src/bitmap.rs            CGImage → sRGB RGBA8
+    src/photos.rs            the system photo library through PhotoKit
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
@@ -77,7 +80,8 @@ crates/
     src/gallery.rs           open photos, cursor, natural sort
     src/scan.rs              recursive folder walk and what it skipped
     src/failures.rs          which photos failed to decode
-    src/platform.rs          what each platform adds
+    src/platform.rs          what each platform adds; where data lives
+    src/folder_library.rs    a folder posing as a library, for tests
     src/chrome.rs            when overlay controls are visible
     src/commands.rs          commands and their key bindings
     src/diagnostics.rs       log file and panic report
@@ -376,5 +380,5 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 | 3b | PNG/GIF/WebP/BMP/TIFF decoding | done |
 | 3b | HEIC decoding (macOS) | done |
 | 3b | AVIF/RAW decoders | not started |
-| 3b | macOS Photos (PhotoKit, read-only source) | not started |
+| 3b | macOS Photos (PhotoKit, read-only source) | done, not yet tried against a real library |
 | – | Display P3 output | not started |

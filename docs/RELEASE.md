@@ -14,7 +14,7 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | O3 | choose a folder or photo without a terminal | 1.0 | unverified | the dialog opens; choosing in it not yet tried |
 | O4 | open a photo from Finder with "Open With" | 1.0 | missing | `winit` 0.30 delivers no open-file event |
 | O5 | view HEIC photos | 1.0 | unverified | decodes in tests; not yet tried in the window |
-| O6 | view my Apple Photos library | 1.0 | missing | design notes in `HANDOFF.md` |
+| O6 | view my Apple Photos library | 1.0 | unverified | tried with a stand-in library; PhotoKit itself needs permission that only the owner can give |
 | **Browse** | | | | |
 | B1 | step through photos without waiting | 1.0 | pass | except held-key Display P3 photos |
 | B2 | see added and removed files without reopening | 1.0 | fail | |

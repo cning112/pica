@@ -1147,7 +1147,7 @@ impl PicaApp {
                         }
                         ui.horizontal(|ui| {
                             // Centred by hand: a horizontal row starts at the left.
-                            let row = if has_library { 400.0 } else { 250.0 };
+                            let row = if has_library { 343.0 } else { 205.0 };
                             ui.add_space((ui.available_width() - row).max(0.0) / 2.0);
                             if ui.button("Open folder…").clicked() {
                                 open = Some(Command::OpenFolder);

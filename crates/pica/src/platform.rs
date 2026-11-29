@@ -13,7 +13,11 @@ pub fn sources() -> DecoderRegistry {
     let mut registry = decoders();
     if let Some(folder) = std::env::var_os("PICA_FAKE_LIBRARY") {
         registry.set_library(Arc::new(FolderLibrary::new(folder.into(), decoders())));
+        return registry;
     }
+    // Apple Photos (ADR-0019).
+    #[cfg(target_os = "macos")]
+    registry.set_library(Arc::new(pica_apple::PhotoKitLibrary));
     registry
 }
 

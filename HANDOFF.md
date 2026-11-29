@@ -85,6 +85,8 @@ Useful development hooks:
 | `PICA_LOG_DIR` | write the log file here instead of the platform's log folder |
 | `PICA_DEBUG=1` | show decode time and cache figures in the title bar |
 | `PICA_SMOKE_FAIL_START=1` | fail graphics setup, to check how that is reported |
+| `PICA_FAKE_LIBRARY=/dir` | use a folder as the photo library |
+| `PICA_DATA_DIR`, `PICA_EXPORT_DIR` | move library edits and library exports |
 
 If `~/.cargo` is not writable (sandboxed agent), build with
 `CARGO_HOME="$PWD/.cargo-home"` — that directory is gitignored.
@@ -174,27 +176,13 @@ Suggested order, each step independently testable:
 HEIC/AVIF (`libheif-rs`) and RAW embedded previews register through
 `DecoderRegistry::register` without touching the app.
 
-## Future: macOS Photos as a read-only source (Phase 3b)
+## Apple Photos
 
-The recommended path is a **PhotoKit bridge**, not direct `Photos.sqlite` access. It gets
-the standard Photos permission prompt, resolves iCloud "Optimize Mac Storage" assets via
-`PHImageManager`, and survives schema changes. Direct SQLite access would require Full Disk
-Access, breaks on schema revisions, and cannot fetch cloud-only originals.
-
-When this is picked up:
-
-* Introduce a `MediaSource` / `AssetLocation { FilePath, PhotoKit(uuid) }` seam so the
-  decode queue and WGSL renderer stay unchanged.
-* Never write sidecars inside `.photoslibrary`; use
-  `~/Library/Application Support/Pica/sidecars/<asset_uuid>.sidecar.json`.
-* Filter the query to image UTTIs and drop companion `.mov` rows for Live Photos; retain
-  the media-group UUID for pairing.
-* Show a cloud badge for assets with no local original; fetch on demand through PhotoKit.
-* Keep it behind `#[cfg(target_os = "macos")]` and an optional feature so Windows/Linux
-  and the current folder viewer build without Apple frameworks.
-
-Do this after Phase 3a (filesystem index + gallery); the current `Gallery`/decoder API is
-deliberately asset-oriented enough to extend later.
+Built on PhotoKit ([ADR-0019](docs/adr/0019-read-apple-photos-through-photokit.md)) in
+`pica-apple/src/photos.rs`. Only a person can grant access, so nothing automated reaches
+past the permission check: `PICA_FAKE_LIBRARY=<folder>` stands a folder in for the library
+and exercises everything above `PhotoLibrary`. Possible follow-ups: albums, Live Photo
+pairing, a badge for pictures still in iCloud, and reloading when the library changes.
 
 ## Other follow-ups
 

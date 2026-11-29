@@ -2,10 +2,11 @@
 
 [![CI](https://github.com/cning112/pica/actions/workflows/ci.yml/badge.svg)](https://github.com/cning112/pica/actions/workflows/ci.yml)
 
-A fast, colour-managed desktop photo viewer for local folders, written in Rust.
+A fast, colour-managed desktop photo viewer for local folders and Apple Photos, written
+in Rust.
 
-Pica is a clean-room take on the workflow of Google's Picasa: point it at a folder and
-step through your photos immediately. There is no import step, and your originals are
+Pica is a clean-room take on the workflow of Google's Picasa: point it at your photos and
+step through them immediately. There is no import step, and your originals are
 never rewritten. It contains no code or assets from Picasa.
 
 ![Pica showing a test image](docs/screenshot.png)
@@ -66,8 +67,16 @@ drop one onto it.
 
 ## Apple Photos
 
-Pica can't open the Photos library. In Photos, select pictures and use
-**File → Export** to save them as JPEG in an ordinary folder, then open that folder.
+On macOS, choose **Open Apple Photos** (or press `Cmd` + `L`) in `Pica.app`. The first time,
+macOS asks whether Pica may read your photos. All pictures are shown, oldest first, opening
+on the newest, as they look in Photos. Pictures kept only in iCloud are downloaded as you
+reach them.
+
+Pica never changes the library. Your adjustments are saved in
+`~/Library/Application Support/Pica`, and exports go to `Pictures/Pica Exports`.
+
+This works only from the app (build it as above), not from the `pica` command. Albums and
+videos are not shown, and only the system photo library can be opened.
 
 ## Keys and mouse
 
@@ -85,6 +94,7 @@ Pica can't open the Photos library. In Photos, select pictures and use
 | `,` / `.` | contrast −/+ |
 | `0` | reset all adjustments |
 | `Cmd`/`Ctrl` + `O` | open a folder (add `Shift` for a single photo) |
+| `Cmd` + `L` | open Apple Photos (macOS) |
 | `Cmd`/`Ctrl` + `E` | export an edited copy |
 | `Ctrl` + `Cmd` + `F`, `F11` | full screen |
 | `?` | show the shortcuts |
