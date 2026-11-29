@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Context, Result};
 use pica_core::decode::DecodeLevel;
+use pica_core::DecodeTarget;
 use pica_core::{CropRect, DecoderRegistry};
 
 use crate::gpu::ImageRenderer;
@@ -23,7 +24,7 @@ pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
 
     let cancel = AtomicBool::new(false);
     let frame = decoder
-        .decode_scaled(image_path, 1024, &cancel)
+        .decode_scaled(image_path, DecodeTarget::LongEdge(1024), &cancel)
         .with_context(|| format!("could not decode {}", image_path.display()))?;
     println!(
         "decoded {}x{} (orientation {}, ICC applied: {}, preview: {})",

@@ -9,6 +9,7 @@ use jpeg_decoder::{Decoder, PixelFormat};
 
 use super::{DecodedFrame, FormatDecoder, Probe};
 use crate::error::{check_cancelled, PicaError, Result};
+use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
 use crate::metadata::read_exif;
 
@@ -80,7 +81,8 @@ impl FormatDecoder for JpegFormat {
 
         // Fall back to a cheap scaled decode rather than pretending a thumbnail
         // exists (many modern cameras omit it).
-        let mut frame = self.decode_scaled(path, PREVIEW_FALLBACK_DIM, cancel)?;
+        let target = DecodeTarget::LongEdge(PREVIEW_FALLBACK_DIM);
+        let mut frame = self.decode_scaled(path, target, cancel)?;
         frame.is_preview = true;
         Ok(Some(frame))
     }
@@ -88,52 +90,51 @@ impl FormatDecoder for JpegFormat {
     fn decode_scaled(
         &self,
         path: &Path,
-        max_dim: u32,
+        target: DecodeTarget,
         cancel: &AtomicBool,
     ) -> Result<DecodedFrame> {
-        decode_file(path, Some(max_dim), cancel)
+        decode_file(path, target, cancel)
     }
 
     fn decode_full(&self, path: &Path, cancel: &AtomicBool) -> Result<DecodedFrame> {
-        decode_file(path, None, cancel)
+        decode_file(path, DecodeTarget::Full, cancel)
     }
 }
 
-fn decode_file(
-    path: &Path,
-    target_max_dim: Option<u32>,
-    cancel: &AtomicBool,
-) -> Result<DecodedFrame> {
+fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result<DecodedFrame> {
     check_cancelled(cancel)?;
     let exif = read_exif(path)?;
     check_cancelled(cancel)?;
 
     let mut decoder = JpegFormat::open_decoder(path)?;
+    decoder
+        .read_info()
+        .map_err(|e| PicaError::decode(path, e))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| PicaError::decode(path, "JPEG header contains no frame"))?;
+    // `info()` reports the *output* size once `scale` has run, so capture the
+    // original dimensions first.
+    let (source_width, source_height) = (u32::from(info.width), u32::from(info.height));
 
-    // `scale` performs a DCT-domain shrink. `info()` reports the *output* size,
-    // so capture the original dimensions before scaling for the frame metadata.
-    let mut source_dimensions = None;
-    let (out_w, out_h) = match target_max_dim {
-        Some(max_dim) => {
-            let max_dim = max_dim.clamp(1, u16::MAX as u32) as u16;
+    let (out_w, out_h) = match target {
+        DecodeTarget::Full => (info.width, info.height),
+        _ => {
+            // The target is defined on the image as displayed; EXIF
+            // orientations 5–8 swap the stored axes.
+            let (width, height) = if (5..=8).contains(&exif.orientation) {
+                (source_height, source_width)
+            } else {
+                (source_width, source_height)
+            };
+            let edge = target
+                .long_edge_for(width, height)
+                .clamp(1, u16::MAX as u32) as u16;
+            // `scale` performs a DCT-domain shrink: it picks the smallest of
+            // 1/8, 1/4, 1/2 and 1 that reaches `edge` on either axis.
             decoder
-                .read_info()
-                .map_err(|e| PicaError::decode(path, e))?;
-            if let Some(info) = decoder.info() {
-                source_dimensions = Some((u32::from(info.width), u32::from(info.height)));
-            }
-            decoder
-                .scale(max_dim, max_dim)
+                .scale(edge, edge)
                 .map_err(|e| PicaError::decode(path, e))?
-        }
-        None => {
-            decoder
-                .read_info()
-                .map_err(|e| PicaError::decode(path, e))?;
-            let info = decoder
-                .info()
-                .ok_or_else(|| PicaError::decode(path, "JPEG header contains no frame"))?;
-            (info.width, info.height)
         }
     };
 
@@ -156,8 +157,6 @@ fn decode_file(
         .ok_or_else(|| PicaError::decode(path, "JPEG header contains no frame"))?;
     let image = pixels_to_rgba(&raw, out_w, out_h, info.pixel_format, path)?;
     let icc = decoder.icc_profile();
-    let (source_width, source_height) =
-        source_dimensions.unwrap_or((u32::from(info.width), u32::from(info.height)));
 
     super::finish_frame(
         image,

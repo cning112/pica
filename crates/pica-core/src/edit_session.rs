@@ -136,24 +136,37 @@ impl EditSession {
         self.last_change = None;
 
         let path = self.image.as_ref()?;
-
-        if let Some(pending) = self.writer.pending_for(path) {
-            self.stack = pending;
-            return None;
-        }
-
-        match sidecar::load(path) {
-            Ok(Some(mut stack)) => {
-                stack.normalize();
+        match self.saved_stack(path) {
+            Ok(stack) => {
                 self.stack = stack;
                 None
             }
-            Ok(None) => None,
             Err(error) => Some(format!(
                 "Sidecar for {} is unreadable: {error}",
                 path.display()
             )),
         }
+    }
+
+    /// The edits that apply to `image` right now: the live stack for the open
+    /// image, otherwise what is queued for or stored in its sidecar. An
+    /// unreadable sidecar counts as unedited here; [`Self::open`] reports it.
+    pub fn stack_for(&self, image: &Path) -> EditStack {
+        if self.image.as_deref() == Some(image) {
+            return self.stack.clone();
+        }
+        self.saved_stack(image).unwrap_or_default()
+    }
+
+    /// A queued write wins over disk, preventing a stale read during the write
+    /// window.
+    fn saved_stack(&self, image: &Path) -> crate::error::Result<EditStack> {
+        if let Some(pending) = self.writer.pending_for(image) {
+            return Ok(pending);
+        }
+        let mut stack = sidecar::load(image)?.unwrap_or_default();
+        stack.normalize();
+        Ok(stack)
     }
 
     /// Flushes and joins the writer thread. Safe to call more than once.
@@ -179,6 +192,36 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, b"not really a jpeg").unwrap();
         path
+    }
+
+    #[test]
+    fn stack_for_reports_live_queued_and_stored_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = image(dir.path(), "a.jpg");
+        let b = image(dir.path(), "b.jpg");
+        let c = image(dir.path(), "c.jpg");
+        save_atomic(
+            &b,
+            &EditStack {
+                rotation_quarters: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut session = EditSession::new(Duration::from_millis(300));
+        session.open(Some(a.clone()));
+        session.stack_mut().rotation_quarters = 3;
+        session.mark_edited();
+
+        // The open image: unsaved edits count.
+        assert_eq!(session.stack_for(&a).rotation_quarters, 3);
+        // Another image: its sidecar; none at all means unedited.
+        assert_eq!(session.stack_for(&b).rotation_quarters, 1);
+        assert!(session.stack_for(&c).is_identity());
+        // Straight after switching, the write for `a` may still be queued.
+        session.open(Some(c));
+        assert_eq!(session.stack_for(&a).rotation_quarters, 3);
     }
 
     #[test]

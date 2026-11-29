@@ -67,9 +67,8 @@ shader rotation) and fix 7 (fit-sized targets).
 * `CachedCopy` records the decoded long edge, not just the level. `is_better` upgrades a
   same-level copy when the window grows; `best_frame_copy`/`texture_cache.cached_copy`
   feed the planner.
-* Screen-fit requests are sized to the fitted image (`0.8 ×` displayed long edge) and
-  quantized to the actual DCT step (1/8, 1/4, 1/2, 1). Unknown dimensions defer
-  screen-fit until the preview arrives, avoiding a viewport-sized full decode.
+* Screen-fit requests carry a `FitSpec` and are sized by the decoder (ADR-0001), which
+  covers rotation and crop and does not wait for the preview.
 * `Resized` debounces 150 ms, upgrades immediately from a larger cached frame, then
   re-plans. Verified in a real window: 1200×840 (texture 1500) → 3800×2400 (texture 3000).
 * Large windows no longer force a full decode: 3800×2400 from a 6000 px source targets
@@ -82,7 +81,7 @@ for no-thumbnail/progressive files (10).
 ## Commands
 
 ```bash
-cargo test --workspace                 # 87 tests, no GPU required
+cargo test --workspace                 # 100 tests, no GPU required
 cargo clippy --workspace --all-targets # clean
 cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica.png
 RUST_LOG=info cargo run -p pica -- samples/gradient.jpg

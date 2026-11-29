@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 
 use crate::error::{PicaError, Result};
+use crate::fit::DecodeTarget;
 use crate::formats::{DecodedFrame, DecoderRegistry};
 
 /// Which quality tier a decode belongs to.
@@ -68,8 +69,8 @@ pub struct DecodeTask {
     pub path: PathBuf,
     pub priority: DecodePriority,
     pub level: DecodeLevel,
-    /// `Some(dim)` requests codec-native scaling; `None` means full resolution.
-    pub target_max_dim: Option<u32>,
+    /// How large the result has to be.
+    pub target: DecodeTarget,
     pub cancel_token: Arc<AtomicBool>,
 }
 
@@ -78,14 +79,14 @@ impl DecodeTask {
         file_id: u64,
         path: impl Into<PathBuf>,
         level: DecodeLevel,
-        target_max_dim: Option<u32>,
+        target: DecodeTarget,
     ) -> Self {
         Self {
             file_id,
             path: path.into(),
             priority: level.priority(),
             level,
-            target_max_dim,
+            target,
             cancel_token: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -152,11 +153,12 @@ type TaskKey = (u64, DecodeLevel);
 
 /// The live request for a `(file, level)` slot.
 ///
-/// The token lets navigation cancel it; the target size lets a genuine change
-/// (e.g. a resize) replace it while an identical request is coalesced.
+/// The token lets navigation cancel it; the target lets a genuine change (a
+/// larger window, a rotation or crop) replace it while a request it already
+/// satisfies is coalesced.
 struct ActiveRequest {
     token: Arc<AtomicBool>,
-    target_max_dim: Option<u32>,
+    target: DecodeTarget,
 }
 
 struct Shared {
@@ -228,11 +230,11 @@ impl DecodeService {
 
     /// Enqueues a job.
     ///
-    /// If an identical request (same file, level and target size) is already
-    /// queued or decoding, this is a no-op: restarting it would throw away
+    /// If a queued or running request for the same file and level already
+    /// satisfies this target, this is a no-op: restarting it would throw away
     /// useful work — and with a non-abortable full-res decode, do so again and
-    /// again during key-repeat navigation. A request with a different target
-    /// size (e.g. after a window resize) replaces and cancels the old one.
+    /// again during key-repeat navigation. Otherwise (e.g. the window grew or
+    /// the image was rotated) the new request replaces and cancels the old one.
     pub fn submit(&self, task: DecodeTask) {
         if task.is_cancelled() {
             return;
@@ -250,11 +252,8 @@ impl DecodeService {
             let mut active = self.shared.active.lock().expect("active map poisoned");
             if let Some(existing) = active.get(&key) {
                 if !existing.token.load(AtomicOrdering::Relaxed)
-                    && target_at_least(existing.target_max_dim, task.target_max_dim)
+                    && existing.target.satisfies(&task.target)
                 {
-                    // Already queued or in flight with a request at least as
-                    // demanding as this one. Re-planning after a resize may ask
-                    // for a smaller copy; keep the larger one.
                     return;
                 }
             }
@@ -262,7 +261,7 @@ impl DecodeService {
                 key,
                 ActiveRequest {
                     token: Arc::clone(&task.cancel_token),
-                    target_max_dim: task.target_max_dim,
+                    target: task.target,
                 },
             );
             if let Some(previous) = previous {
@@ -437,16 +436,6 @@ fn worker_loop(
 
 /// Removes a finished request from the active map, but only if it is still the
 /// request that this worker owns. A newer submission may have replaced it.
-/// Does a running request produce at least the pixels a new request needs?
-fn target_at_least(existing: Option<u32>, requested: Option<u32>) -> bool {
-    match (existing, requested) {
-        // `None` is full resolution.
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(existing), Some(requested)) => existing >= requested,
-    }
-}
-
 fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
     if let Ok(mut active) = shared.active.lock() {
         if active
@@ -468,15 +457,15 @@ fn decode_task(registry: &DecoderRegistry, task: &DecodeTask) -> Result<DecodedF
             match decoder.decode_fast_preview(&task.path, &task.cancel_token)? {
                 Some(frame) => Ok(frame),
                 None => {
-                    let mut frame = decoder.decode_scaled(&task.path, 320, &task.cancel_token)?;
+                    let mut frame =
+                        decoder.decode_scaled(&task.path, task.target, &task.cancel_token)?;
                     frame.is_preview = true;
                     Ok(frame)
                 }
             }
         }
         DecodeLevel::ScreenFit => {
-            let max_dim = task.target_max_dim.unwrap_or(2048).max(1);
-            decoder.decode_scaled(&task.path, max_dim, &task.cancel_token)
+            decoder.decode_scaled(&task.path, task.target, &task.cancel_token)
         }
         DecodeLevel::FullRes => decoder.decode_full(&task.path, &task.cancel_token),
     }
@@ -545,7 +534,7 @@ mod tests {
         fn decode_scaled(
             &self,
             _path: &Path,
-            _max_dim: u32,
+            _target: DecodeTarget,
             _cancel: &AtomicBool,
         ) -> Result<DecodedFrame> {
             self.count();
@@ -582,7 +571,7 @@ mod tests {
                     path: PathBuf::from("x.fake"),
                     priority,
                     level: DecodeLevel::FullRes,
-                    target_max_dim: None,
+                    target: DecodeTarget::Full,
                     cancel_token: Arc::new(AtomicBool::new(false)),
                 },
                 seq,
@@ -606,7 +595,7 @@ mod tests {
             1,
             "a.fake",
             DecodeLevel::ScreenFit,
-            Some(64),
+            DecodeTarget::LongEdge(64),
         ));
         let event = svc
             .recv_timeout(Duration::from_secs(2))
@@ -619,7 +608,7 @@ mod tests {
     #[test]
     fn cancellation_after_submit_suppresses_result() {
         let (svc, _calls) = service(80);
-        let task = DecodeTask::new(7, "slow.fake", DecodeLevel::FullRes, None);
+        let task = DecodeTask::new(7, "slow.fake", DecodeLevel::FullRes, DecodeTarget::Full);
         let token = Arc::clone(&task.cancel_token);
         svc.submit(task);
         token.store(true, AtomicOrdering::Release);
@@ -632,8 +621,18 @@ mod tests {
     #[test]
     fn cancel_except_keeps_only_window_files() {
         let (svc, _calls) = service(60);
-        let t1 = DecodeTask::new(1, "keep.fake", DecodeLevel::Preview, Some(64));
-        let t2 = DecodeTask::new(2, "drop.fake", DecodeLevel::Preview, Some(64));
+        let t1 = DecodeTask::new(
+            1,
+            "keep.fake",
+            DecodeLevel::Preview,
+            DecodeTarget::LongEdge(64),
+        );
+        let t2 = DecodeTask::new(
+            2,
+            "drop.fake",
+            DecodeLevel::Preview,
+            DecodeTarget::LongEdge(64),
+        );
         let tok2 = Arc::clone(&t2.cancel_token);
         svc.submit(t1);
         svc.submit(t2);
@@ -649,10 +648,20 @@ mod tests {
     #[test]
     fn identical_request_is_coalesced_not_restarted() {
         let (svc, calls) = service(40);
-        let first = DecodeTask::new(5, "x.fake", DecodeLevel::Preview, Some(64));
+        let first = DecodeTask::new(
+            5,
+            "x.fake",
+            DecodeLevel::Preview,
+            DecodeTarget::LongEdge(64),
+        );
         let first_token = Arc::clone(&first.cancel_token);
         svc.submit(first);
-        svc.submit(DecodeTask::new(5, "x.fake", DecodeLevel::Preview, Some(64)));
+        svc.submit(DecodeTask::new(
+            5,
+            "x.fake",
+            DecodeLevel::Preview,
+            DecodeTarget::LongEdge(64),
+        ));
 
         assert!(
             !first_token.load(AtomicOrdering::Acquire),
@@ -669,7 +678,12 @@ mod tests {
     #[test]
     fn in_flight_request_is_not_restarted() {
         let (svc, calls) = service(150);
-        let first = DecodeTask::new(6, "slow.fake", DecodeLevel::ScreenFit, Some(64));
+        let first = DecodeTask::new(
+            6,
+            "slow.fake",
+            DecodeLevel::ScreenFit,
+            DecodeTarget::LongEdge(64),
+        );
         let first_token = Arc::clone(&first.cancel_token);
         svc.submit(first);
         thread::sleep(Duration::from_millis(30)); // let a worker pick it up
@@ -677,7 +691,7 @@ mod tests {
             6,
             "slow.fake",
             DecodeLevel::ScreenFit,
-            Some(64),
+            DecodeTarget::LongEdge(64),
         ));
 
         assert!(!first_token.load(AtomicOrdering::Acquire));
@@ -691,14 +705,19 @@ mod tests {
     #[test]
     fn smaller_target_does_not_replace_a_larger_request() {
         let (svc, _calls) = service(100);
-        let first = DecodeTask::new(9, "x.fake", DecodeLevel::ScreenFit, Some(3000));
+        let first = DecodeTask::new(
+            9,
+            "x.fake",
+            DecodeLevel::ScreenFit,
+            DecodeTarget::LongEdge(3000),
+        );
         let first_token = Arc::clone(&first.cancel_token);
         svc.submit(first);
         svc.submit(DecodeTask::new(
             9,
             "x.fake",
             DecodeLevel::ScreenFit,
-            Some(1500),
+            DecodeTarget::LongEdge(1500),
         ));
         assert!(
             !first_token.load(AtomicOrdering::Acquire),
@@ -707,25 +726,30 @@ mod tests {
         let event = svc
             .recv_timeout(Duration::from_secs(2))
             .expect("original request should finish");
-        assert_eq!(event.task.target_max_dim, Some(3000));
+        assert_eq!(event.task.target, DecodeTarget::LongEdge(3000));
     }
 
     #[test]
     fn changed_target_replaces_the_running_request() {
         let (svc, _calls) = service(100);
-        let first = DecodeTask::new(8, "x.fake", DecodeLevel::ScreenFit, Some(64));
+        let first = DecodeTask::new(
+            8,
+            "x.fake",
+            DecodeLevel::ScreenFit,
+            DecodeTarget::LongEdge(64),
+        );
         let first_token = Arc::clone(&first.cancel_token);
         svc.submit(first);
         svc.submit(DecodeTask::new(
             8,
             "x.fake",
             DecodeLevel::ScreenFit,
-            Some(128),
+            DecodeTarget::LongEdge(128),
         ));
         assert!(first_token.load(AtomicOrdering::Acquire));
         let event = svc
             .recv_timeout(Duration::from_secs(2))
             .expect("replacement should decode");
-        assert_eq!(event.task.target_max_dim, Some(128));
+        assert_eq!(event.task.target, DecodeTarget::LongEdge(128));
     }
 }

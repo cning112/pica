@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use crate::error::{PicaError, Result};
+use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
 use crate::metadata::ExifInfo;
 
@@ -90,9 +91,15 @@ pub trait FormatDecoder: Send + Sync {
     fn decode_fast_preview(&self, path: &Path, cancel: &AtomicBool)
         -> Result<Option<DecodedFrame>>;
 
-    /// Level 1: decode-to-fit using codec-native downscaling (JPEG DCT scaling).
-    fn decode_scaled(&self, path: &Path, max_dim: u32, cancel: &AtomicBool)
-        -> Result<DecodedFrame>;
+    /// Level 1: decode using codec-native downscaling (JPEG DCT scaling). The
+    /// result's long edge is at least `target.long_edge_for(..)` of the image's
+    /// oriented dimensions, which the decoder learns from the header.
+    fn decode_scaled(
+        &self,
+        path: &Path,
+        target: DecodeTarget,
+        cancel: &AtomicBool,
+    ) -> Result<DecodedFrame>;
 
     /// Level 2: full-resolution decode.
     fn decode_full(&self, path: &Path, cancel: &AtomicBool) -> Result<DecodedFrame>;

@@ -11,7 +11,7 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use pica_core::cache::ByteLru;
 use pica_core::decode::{DecodeEvent, DecodeLevel, DecodeService, DecodeTask};
 use pica_core::formats::DecodedFrame;
-use pica_core::{DecoderRegistry, EditSession, EditStack};
+use pica_core::{DecodeTarget, DecoderRegistry, EditSession, EditStack, FitSpec};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -48,12 +48,22 @@ struct FrameKey {
 #[derive(Clone, Copy)]
 struct DisplayState {
     file_id: u64,
-    /// Logical (full-resolution, oriented, cropped) dimensions.
+    /// Logical (full-resolution, oriented, uncropped) dimensions.
     width: u32,
     height: u32,
     level: DecodeLevel,
     /// Actual texture long edge, used to detect a same-level upgrade.
     decoded_long_edge: u32,
+}
+
+impl DisplayState {
+    fn cached_copy(&self) -> CachedCopy {
+        CachedCopy {
+            level: self.level,
+            long_edge: self.decoded_long_edge,
+            source: (self.width, self.height),
+        }
+    }
 }
 
 struct Status {
@@ -281,15 +291,8 @@ impl PicaApp {
         let best = self.best_cached(file_id);
 
         if let Some((level, frame)) = best {
-            let existing_copy = existing.map(|display| CachedCopy {
-                level: display.level,
-                long_edge: display.decoded_long_edge,
-            });
-            let candidate = CachedCopy {
-                level,
-                long_edge: frame.width.max(frame.height),
-            };
-            if prefetch::is_better(existing_copy, candidate) {
+            let existing_copy = existing.map(|display| display.cached_copy());
+            if prefetch::is_better(existing_copy, copy_of(level, &frame)) {
                 let display = self.upload_texture_for(file_id, level, &frame);
                 self.display = Some(display);
                 return;
@@ -339,7 +342,7 @@ impl PicaApp {
                 zoomed: self.view.zoom > 1.001,
                 preview_dim: prefetch::PREVIEW_DIM,
             },
-            |id| self.screen_target_for(id),
+            |id| self.fit_for(id),
             |id| self.best_frame_copy(id),
             |id| self.textures.cached_copy(&id),
         );
@@ -353,7 +356,7 @@ impl PicaApp {
                     job.file_id,
                     path.to_path_buf(),
                     job.level,
-                    job.target_max_dim,
+                    job.target,
                 ));
             }
         }
@@ -370,60 +373,20 @@ impl PicaApp {
         .find_map(|level| {
             self.frames
                 .peek(&FrameKey { file_id, level })
-                .map(|frame| CachedCopy {
-                    level,
-                    long_edge: frame.width.max(frame.height),
-                })
+                .map(|frame| copy_of(level, frame))
         })
     }
 
-    /// Logical source dimensions for viewport sizing. Current edits are applied
-    /// so a rotated/cropped image sizes to what is actually on screen.
-    fn logical_dimensions_for(&self, file_id: u64) -> Option<(u32, u32)> {
-        if self
-            .display
-            .is_some_and(|display| display.file_id == file_id)
-        {
-            if let Some(dims) = self.display_dimensions() {
-                return Some((
-                    dims.x.round().max(1.0) as u32,
-                    dims.y.round().max(1.0) as u32,
-                ));
-            }
-        }
-        for level in [
-            DecodeLevel::FullRes,
-            DecodeLevel::ScreenFit,
-            DecodeLevel::Preview,
-        ] {
-            if let Some(frame) = self.frames.peek(&FrameKey { file_id, level }) {
-                return Some(frame.logical_dimensions());
-            }
-        }
-        self.textures.logical_dimensions(&file_id)
-    }
-
-    /// Long edge to request for a screen-fit decode of this image, or `None`
-    /// until its dimensions are known (preview not decoded yet).
-    fn screen_target_for(&self, file_id: u64) -> Option<u32> {
-        let screen_max = self
-            .gpu
-            .as_ref()
-            .map(|gpu| gpu.config.width.max(gpu.config.height))
-            .unwrap_or(2048)
-            .max(1);
-        let (width, height) = self.logical_dimensions_for(file_id)?;
-        let viewport = self.viewport();
-        let desired = prefetch::fitted_screen_target(
-            viewport.width(),
-            viewport.height(),
-            width,
-            height,
-            screen_max,
-        );
-        // Canonicalize to the DCT factor's real output so re-planning cannot
-        // cancel and restart a decode that would produce the same pixels.
-        Some(prefetch::quantize_screen_target(width.max(height), desired))
+    /// What the fit view needs from an image: the viewport plus that image's own
+    /// crop and rotation.
+    fn fit_for(&self, file_id: u64) -> FitSpec {
+        let edits = self
+            .gallery
+            .path_at(file_id)
+            .map(|path| self.edit_session.stack_for(path))
+            .unwrap_or_default();
+        let (width, height) = self.gpu.as_ref().map(Gpu::screen_size).unwrap_or((1, 1));
+        FitSpec::new(width, height, &edits)
     }
 
     /// Full resolution is only worth decoding once the user zooms past fit.
@@ -445,7 +408,7 @@ impl PicaApp {
                 file_id,
                 path.to_path_buf(),
                 DecodeLevel::FullRes,
-                None,
+                DecodeTarget::Full,
             ));
         }
     }
@@ -482,16 +445,9 @@ impl PicaApp {
                     .insert(FrameKey { file_id, level }, frame.clone());
 
                 let is_current = self.gallery.current_id() == Some(file_id);
-                let frame_long = frame.width.max(frame.height);
-                let candidate = CachedCopy {
-                    level,
-                    long_edge: frame_long,
-                };
+                let candidate = copy_of(level, &frame);
                 let should_upload = if is_current {
-                    let existing = self.display.map(|display| CachedCopy {
-                        level: display.level,
-                        long_edge: display.decoded_long_edge,
-                    });
+                    let existing = self.display.map(|display| display.cached_copy());
                     prefetch::is_better(existing, candidate)
                 } else {
                     // Neighbours may be warm at screen-fit quality too. Never
@@ -506,12 +462,6 @@ impl PicaApp {
                     if is_current {
                         self.display = Some(display);
                     }
-                }
-                // The first preview is what reveals an image's dimensions; now
-                // a screen-fit request can be sized to the fitted image rather
-                // than the whole viewport.
-                if level == DecodeLevel::Preview {
-                    self.request_prefetch();
                 }
                 self.request_redraw();
             }
@@ -1425,6 +1375,14 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         if let Some(decode) = self.decode.as_mut() {
             decode.shutdown();
         }
+    }
+}
+
+fn copy_of(level: DecodeLevel, frame: &DecodedFrame) -> CachedCopy {
+    CachedCopy {
+        level,
+        long_edge: frame.width.max(frame.height),
+        source: frame.logical_dimensions(),
     }
 }
 

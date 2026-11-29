@@ -492,6 +492,7 @@ impl TextureCache {
         self.cache.peek(id).map(|texture| CachedCopy {
             level: texture.level,
             long_edge: texture.width.max(texture.height),
+            source: (texture.image_width, texture.image_height),
         })
     }
 

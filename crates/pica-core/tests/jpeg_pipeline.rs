@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use image::{ImageFormat, RgbImage};
 use pica_core::formats::{DecodedFrame, FormatDecoder, JpegFormat};
 use pica_core::metadata::{build_app1_segment, build_tiff, read_exif};
+use pica_core::{CropRect, DecodeTarget, EditStack, FitSpec};
 
 fn encode_jpeg(width: u32, height: u32, pixels: &[[u8; 3]]) -> Vec<u8> {
     let mut img = RgbImage::new(width, height);
@@ -123,13 +124,63 @@ fn scaled_decode_uses_dct_shrink_and_respects_limit() {
     let jpeg = encode_jpeg(8, 4, &[[200, 100, 50]; 32]);
     let fixture = write_fixture("scaled.jpg", &jpeg);
     let frame = JpegFormat
-        .decode_scaled(&fixture.path, 2, &false.into())
+        .decode_scaled(&fixture.path, DecodeTarget::LongEdge(2), &false.into())
         .unwrap();
     assert!(frame.width <= 2 && frame.height <= 2);
     assert_eq!((frame.width, frame.height), (2, 1));
     // The frame is small, but geometry must use the full source dimensions.
     assert_eq!((frame.source_width, frame.source_height), (8, 4));
     assert_eq!(frame.logical_dimensions(), (8, 4));
+}
+
+/// A flat 800×400 JPEG stored sideways (EXIF orientation 6), so it displays as
+/// 400×800.
+fn portrait_fixture() -> Fixture {
+    let jpeg = encode_jpeg(800, 400, &vec![[90, 160, 210]; 800 * 400]);
+    write_fixture("portrait.jpg", &splice_app1(&jpeg, &build_tiff(6, None)))
+}
+
+fn decoded_size(fixture: &Fixture, viewport: (u32, u32), edits: &EditStack) -> (u32, u32) {
+    let target = DecodeTarget::Fit(FitSpec::new(viewport.0, viewport.1, edits));
+    let frame = JpegFormat
+        .decode_scaled(&fixture.path, target, &false.into())
+        .unwrap();
+    assert_eq!(frame.logical_dimensions(), (400, 800));
+    (frame.width, frame.height)
+}
+
+#[test]
+fn fit_decode_picks_the_dct_scale_for_the_displayed_orientation() {
+    // Upright, a 400×800 view fits at 200 px tall: a quarter decode is enough.
+    let fixture = portrait_fixture();
+    let size = decoded_size(&fixture, (400, 200), &EditStack::default());
+    assert_eq!(size, (100, 200));
+}
+
+#[test]
+fn fit_decode_grows_when_the_image_is_rotated_to_fill_the_viewport() {
+    let fixture = portrait_fixture();
+    let edits = EditStack {
+        rotation_quarters: 1,
+        ..Default::default()
+    };
+    assert_eq!(decoded_size(&fixture, (400, 200), &edits), (200, 400));
+}
+
+#[test]
+fn fit_decode_grows_when_the_image_is_cropped() {
+    let fixture = portrait_fixture();
+    let edits = EditStack {
+        crop: CropRect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.25,
+            height: 0.25,
+        },
+        ..Default::default()
+    };
+    // Only a quarter of each axis is visible, so the whole image is needed.
+    assert_eq!(decoded_size(&fixture, (400, 200), &edits), (400, 800));
 }
 
 #[test]

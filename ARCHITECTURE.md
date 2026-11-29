@@ -49,6 +49,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 crates/
   pica-core/                 UI-free, testable core
     src/error.rs             typed errors + cancellation helper
+    src/fit.rs               decode targets: how many pixels a view needs
     src/image_buf.rs         RGBA8 buffer, EXIF orientation 1..8, resampling
     src/metadata.rs          APP1 scan, TIFF IFD walker, EXIF thumbnails
     src/color.rs             ICC → sRGB transform (qcms), chunked cancellation
@@ -115,17 +116,17 @@ Three tiers (`DecodeLevel`):
 | Level | Priority | Source | Purpose |
 |---|---|---|---|
 | `Preview` | `FastPreview` (2) | EXIF thumbnail, else 1/4 DCT or 320 px fallback | level 0, immediate display |
-| `ScreenFit` | `ScreenFit` (1) | DCT-scaled to the viewport's long edge | crisp fit view |
+| `ScreenFit` | `ScreenFit` (1) | DCT-scaled to the fit specification | crisp fit view |
 | `FullRes` | `BackgroundPrefetch` (0) | full decode | requested only when zoomed past fit |
 
 * `DecodeService` owns a `BinaryHeap` ordered by priority then submission order, plus a
   worker pool (available parallelism clamped to 2–6).
 * Every `DecodeTask` carries `Arc<AtomicBool>`; `cancel_except(&window_ids)` flips every
   token outside the new window.
-* Identical submissions — same `(file, level, target_max_dim)` — are **coalesced**: a task
-  already queued or in flight is not restarted. A different target size (e.g. after a
-  resize) replaces and cancels the old request. This is what lets the prefetcher re-plan
-  on every step without throwing away a 100 ms screen-fit decode.
+* A submission that a queued or running request for the same `(file, level)` already
+  **satisfies** is coalesced: the work is not restarted. Anything else (a larger window, a
+  rotation or crop) replaces and cancels the old request. This is what lets the
+  prefetcher re-plan on every step without throwing away a 100 ms screen-fit decode.
 * Workers check the token before decoding, after decoding, and every 64 rows during the
   ICC transform. Results from a flipped token are dropped, never delivered to the UI.
 * **Prefetch policy** (`prefetch.rs`, pure and unit-tested): preview and screen-fit for
@@ -135,15 +136,15 @@ Three tiers (`DecodeLevel`):
   decoded long edge. A screen-fit copy decoded for a 600 px window is *not* accepted for a
   3800 px window: the planner requests a larger copy, and a same-level-but-larger result
   replaces the texture (`is_better`).
-* **Screen-fit targets are sized to the fitted image**, not the viewport. The target is
-  0.8 × the displayed long edge (allowing up to a 1.25× GPU upscale), then quantized to
-  the actual JPEG DCT output (1/8, 1/4, 1/2, 1). This avoids a full decode for a large
-  window, and makes two viewport sizes that pick the same DCT factor produce the same
-  request target. Until a preview reveals an image's dimensions, only the preview is
-  requested; the preview's completion re-plans the screen-fit.
-* **Resize recovery.** `Resized` schedules a 150 ms settle, upgrades immediately from any
-  larger cached frame, then re-runs the planner. A 1200×840 window with a 1500 px
-  screen-fit upgrades to 3000 px after growing to 3800×2400 (verified in a real window).
+* **Screen-fit sizing happens in the decoder**
+  ([ADR-0001](docs/adr/0001-decoder-sizes-screen-fit-decodes.md)). A request carries a
+  `FitSpec` (viewport, crop, rotation). The decoder reads the header and calls
+  `FitSpec::long_edge_for` (0.8 × the displayed size, in whole-image pixels), then picks
+  the smallest DCT scale (1/8, 1/4, 1/2, 1) that reaches it. The planner calls the same
+  function to decide whether a cached copy still covers the view. No decode waits for
+  another to learn an image's dimensions.
+* **Resize recovery.** A settled resize (150 ms) re-runs the planner; a larger cached
+  frame is shown immediately.
 * At fit, the display level is therefore `SCREEN`, not `FULL`. Full resolution is a zoom
   action, not a per-step cost.
 * **Known boundary:** `jpeg-decoder` does not expose an abort hook inside entropy decode.
@@ -278,7 +279,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 87 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace` — 100 tests: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
   view maths, egui sizing behaviour, gallery sorting, bare-filename resolution,
