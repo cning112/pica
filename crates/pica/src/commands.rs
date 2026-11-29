@@ -1,0 +1,117 @@
+//! What the viewer can be asked to do, and which keys ask for it.
+
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Previous,
+    Next,
+    First,
+    Last,
+    Fit,
+    ActualPixels,
+    ZoomIn,
+    ZoomOut,
+    RotateRight,
+    RotateLeft,
+    ExposureUp,
+    ExposureDown,
+    ContrastUp,
+    ContrastDown,
+    ResetEdits,
+    Export,
+    ToggleFullscreen,
+    Escape,
+    Minimize,
+    Quit,
+}
+
+impl Command {
+    /// Whether holding the key down should keep doing it.
+    pub fn repeats(self) -> bool {
+        !matches!(
+            self,
+            Self::Export | Self::ToggleFullscreen | Self::Escape | Self::Quit
+        )
+    }
+}
+
+pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
+    let shift = modifiers.shift_key();
+    let chord = modifiers.super_key() || modifiers.control_key();
+    match key {
+        Key::Named(named) => match named {
+            NamedKey::Escape => Some(Command::Escape),
+            NamedKey::ArrowLeft | NamedKey::Backspace => Some(Command::Previous),
+            NamedKey::ArrowRight | NamedKey::Space => Some(Command::Next),
+            NamedKey::Home => Some(Command::First),
+            NamedKey::End => Some(Command::Last),
+            NamedKey::F11 => Some(Command::ToggleFullscreen),
+            _ => None,
+        },
+        Key::Character(text) => {
+            let text = text.to_lowercase();
+            if chord {
+                return match text.as_str() {
+                    "q" | "w" => Some(Command::Quit),
+                    "m" => Some(Command::Minimize),
+                    "e" => Some(Command::Export),
+                    _ => None,
+                };
+            }
+            match text.as_str() {
+                "f" => Some(Command::Fit),
+                "1" => Some(Command::ActualPixels),
+                "+" | "=" => Some(Command::ZoomIn),
+                "-" => Some(Command::ZoomOut),
+                "r" if shift => Some(Command::RotateLeft),
+                "r" => Some(Command::RotateRight),
+                "]" => Some(Command::ExposureUp),
+                "[" => Some(Command::ExposureDown),
+                "." => Some(Command::ContrastUp),
+                "," => Some(Command::ContrastDown),
+                "0" => Some(Command::ResetEdits),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn character(text: &str, modifiers: ModifiersState) -> Option<Command> {
+        command_for(&Key::Character(text.into()), modifiers)
+    }
+
+    #[test]
+    fn a_chord_never_edits_the_photo() {
+        for text in ["r", "0", "[", "]", ",", ".", "f", "1"] {
+            assert_eq!(character(text, ModifiersState::SUPER), None, "{text}");
+            assert_eq!(character(text, ModifiersState::CONTROL), None, "{text}");
+        }
+        assert_eq!(character("e", ModifiersState::SUPER), Some(Command::Export));
+        assert_eq!(character("e", ModifiersState::empty()), None);
+    }
+
+    #[test]
+    fn shift_reverses_rotation() {
+        assert_eq!(
+            character("R", ModifiersState::SHIFT),
+            Some(Command::RotateLeft)
+        );
+        assert_eq!(
+            character("r", ModifiersState::empty()),
+            Some(Command::RotateRight)
+        );
+    }
+
+    #[test]
+    fn one_off_commands_do_not_repeat() {
+        assert!(Command::Next.repeats());
+        assert!(!Command::Export.repeats());
+        assert!(!Command::Escape.repeats());
+    }
+}

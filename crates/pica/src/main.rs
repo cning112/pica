@@ -8,6 +8,7 @@
 //!   pica --selftest <image> --out <file.png>
 
 mod app;
+mod commands;
 mod exports;
 mod failures;
 mod gallery;

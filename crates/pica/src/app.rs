@@ -16,9 +16,10 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::ModifiersState;
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::commands::{command_for, Command};
 use crate::exports::Exports;
 use crate::failures::Failures;
 use crate::gallery::Gallery;
@@ -1126,128 +1127,101 @@ impl PicaApp {
                 });
         }
 
-        if rotated != 0 {
-            let edits = self.edit_session.stack_mut();
-            edits.rotation_quarters = (edits.rotation_quarters + rotated).rem_euclid(4);
-            self.view.reset();
-            edited = true;
-        }
         if edited {
             self.mark_edited();
+        }
+        if rotated != 0 {
+            self.rotate(rotated);
         }
         if export {
             self.start_export();
         }
     }
 
-    fn handle_key(&mut self, window: &Window, event: &winit::event::KeyEvent) {
-        let shift = self.modifiers.shift_key();
-        let cmd = self.modifiers.super_key() || self.modifiers.control_key();
-
-        if cmd
-            && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("q") || s.eq_ignore_ascii_case("w"))
-        {
-            self.quit = true;
-            return;
-        }
-        if cmd && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("m")) {
-            window.set_minimized(true);
-            return;
-        }
-        if cmd && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("e")) {
-            // Auto-repeat would queue a copy per tick.
-            if !event.repeat {
-                self.start_export();
-            }
-            return;
-        }
-
-        match &event.logical_key {
-            Key::Named(NamedKey::Escape) => self.quit = true,
-            Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::Backspace) => {
-                self.go_relative(-1)
-            }
-            Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Space) => self.go_relative(1),
-            Key::Named(NamedKey::Home) => {
+    fn run(&mut self, command: Command) {
+        match command {
+            Command::Previous => self.go_relative(-1),
+            Command::Next => self.go_relative(1),
+            Command::First => {
                 if self.gallery.first() {
                     self.after_navigation();
                 }
             }
-            Key::Named(NamedKey::End) => {
+            Command::Last => {
                 if self.gallery.last() {
                     self.after_navigation();
                 }
             }
-            Key::Named(NamedKey::F11) => {
-                self.fullscreen = !self.fullscreen;
-                window.set_fullscreen(if self.fullscreen {
-                    Some(Fullscreen::Borderless(None))
-                } else {
-                    None
-                });
+            Command::Fit => {
+                self.view.reset();
+                self.request_redraw();
             }
-            Key::Character(text) => {
-                let key = text.to_lowercase();
-                match key.as_str() {
-                    "f" => {
-                        self.view.reset();
-                        self.request_redraw();
-                    }
-                    "1" => {
-                        if let Some(dims) = self.display_dimensions() {
-                            self.view.zoom_actual_pixels(self.viewport(), dims);
-                            self.maybe_request_full_res();
-                            self.request_redraw();
-                        }
-                    }
-                    "0" => {
-                        *self.edit_session.stack_mut() = EditStack::default();
-                        self.mark_edited();
-                    }
-                    "r" => {
-                        let delta = if shift { -1 } else { 1 };
-                        let edits = self.edit_session.stack_mut();
-                        edits.rotation_quarters = (edits.rotation_quarters + delta).rem_euclid(4);
-                        self.view.reset();
-                        self.mark_edited();
-                    }
-                    "[" => {
-                        let edits = self.edit_session.stack_mut();
-                        edits.exposure_ev = (edits.exposure_ev - 0.1).clamp(-4.0, 4.0);
-                        self.mark_edited();
-                    }
-                    "]" => {
-                        let edits = self.edit_session.stack_mut();
-                        edits.exposure_ev = (edits.exposure_ev + 0.1).clamp(-4.0, 4.0);
-                        self.mark_edited();
-                    }
-                    "," => {
-                        let edits = self.edit_session.stack_mut();
-                        edits.contrast = (edits.contrast - 0.05).clamp(0.2, 3.0);
-                        self.mark_edited();
-                    }
-                    "." => {
-                        let edits = self.edit_session.stack_mut();
-                        edits.contrast = (edits.contrast + 0.05).clamp(0.2, 3.0);
-                        self.mark_edited();
-                    }
-                    "+" | "=" => {
-                        if let Some(dims) = self.display_dimensions() {
-                            self.view.zoom_center(self.viewport(), dims, 1.25);
-                            self.maybe_request_full_res();
-                            self.request_redraw();
-                        }
-                    }
-                    "-" => {
-                        if let Some(dims) = self.display_dimensions() {
-                            self.view.zoom_center(self.viewport(), dims, 0.8);
-                            self.request_redraw();
-                        }
-                    }
-                    _ => {}
+            Command::ActualPixels => {
+                if let Some(dims) = self.display_dimensions() {
+                    self.view.zoom_actual_pixels(self.viewport(), dims);
+                    self.maybe_request_full_res();
+                    self.request_redraw();
                 }
             }
-            _ => {}
+            Command::ZoomIn => {
+                if let Some(dims) = self.display_dimensions() {
+                    self.view.zoom_center(self.viewport(), dims, 1.25);
+                    self.maybe_request_full_res();
+                    self.request_redraw();
+                }
+            }
+            Command::ZoomOut => {
+                if let Some(dims) = self.display_dimensions() {
+                    self.view.zoom_center(self.viewport(), dims, 0.8);
+                    self.request_redraw();
+                }
+            }
+            Command::RotateRight => self.rotate(1),
+            Command::RotateLeft => self.rotate(-1),
+            Command::ExposureUp => self.adjust(|edits| {
+                edits.exposure_ev = (edits.exposure_ev + 0.1).clamp(-4.0, 4.0);
+            }),
+            Command::ExposureDown => self.adjust(|edits| {
+                edits.exposure_ev = (edits.exposure_ev - 0.1).clamp(-4.0, 4.0);
+            }),
+            Command::ContrastUp => self.adjust(|edits| {
+                edits.contrast = (edits.contrast + 0.05).clamp(0.2, 3.0);
+            }),
+            Command::ContrastDown => self.adjust(|edits| {
+                edits.contrast = (edits.contrast - 0.05).clamp(0.2, 3.0);
+            }),
+            Command::ResetEdits => self.adjust(|edits| *edits = EditStack::default()),
+            Command::Export => self.start_export(),
+            Command::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
+            Command::Minimize => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            Command::Escape | Command::Quit => self.quit = true,
+        }
+    }
+
+    /// Applies an edit to the open photo.
+    fn adjust(&mut self, change: impl FnOnce(&mut EditStack)) {
+        if self.gallery.is_empty() {
+            return;
+        }
+        change(self.edit_session.stack_mut());
+        self.mark_edited();
+    }
+
+    fn rotate(&mut self, quarters: i32) {
+        self.view.reset();
+        self.adjust(|edits| {
+            edits.rotation_quarters = (edits.rotation_quarters + quarters).rem_euclid(4);
+        });
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+        if let Some(window) = &self.window {
+            window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
         }
     }
 }
@@ -1460,7 +1434,11 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
-                    self.handle_key(&window, &event);
+                    if let Some(command) = command_for(&event.logical_key, self.modifiers) {
+                        if !event.repeat || command.repeats() {
+                            self.run(command);
+                        }
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
