@@ -240,6 +240,19 @@ impl Gallery {
         })
     }
 
+    /// Takes a photo off the list. If it was current, the one after it takes
+    /// its place, or the one before at the end.
+    pub fn remove(&mut self, id: u64) {
+        let Some(&position) = self.positions.get(&id) else {
+            return;
+        };
+        self.entries.remove(position);
+        if position < self.index || self.index == self.entries.len() {
+            self.index = self.index.saturating_sub(1);
+        }
+        self.index_positions();
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -472,6 +485,25 @@ mod tests {
         fs::write(dir.path().join("d.jpg"), b"x").unwrap();
         assert!(gallery.rescan(&registry));
         assert_eq!(gallery.current().unwrap().name(), "d.jpg");
+    }
+
+    #[test]
+    fn removing_a_photo_keeps_the_place() {
+        let dir = folder(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        gallery.load_from(dir.path(), &registry).unwrap();
+        gallery.set_index(2);
+        let first = gallery.entries[0].id;
+
+        gallery.remove(first);
+        assert_eq!(gallery.current().unwrap().name(), "c.jpg");
+        gallery.remove(gallery.current_id().unwrap());
+        assert_eq!(gallery.current().unwrap().name(), "d.jpg");
+        gallery.remove(gallery.current_id().unwrap());
+        assert_eq!(gallery.current().unwrap().name(), "b.jpg");
+        gallery.remove(gallery.current_id().unwrap());
+        assert!(gallery.is_empty() && gallery.current_id().is_none());
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub enum Command {
     OpenFolder,
     OpenPhoto,
     OpenLibrary,
+    Trash,
+    Reveal,
     ToggleFullscreen,
     ToggleHelp,
     Escape,
@@ -55,6 +57,8 @@ impl Command {
             OpenFolder,
             OpenPhoto,
             OpenLibrary,
+            Trash,
+            Reveal,
             ToggleFullscreen,
             ToggleHelp,
             Escape,
@@ -75,6 +79,8 @@ impl Command {
                 | Self::OpenFolder
                 | Self::OpenPhoto
                 | Self::OpenLibrary
+                | Self::Trash
+                | Self::Reveal
                 | Self::ToggleFullscreen
                 | Self::ToggleHelp
                 | Self::Escape
@@ -87,7 +93,10 @@ pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
     let shift = modifiers.shift_key();
     let chord = modifiers.super_key() || modifiers.control_key();
     match key {
+        // Cmd+Delete on a Mac, whose delete key is Backspace.
+        Key::Named(NamedKey::Backspace) if chord => Some(Command::Trash),
         Key::Named(named) => match named {
+            NamedKey::Delete => Some(Command::Trash),
             NamedKey::Escape => Some(Command::Escape),
             NamedKey::ArrowLeft | NamedKey::Backspace => Some(Command::Previous),
             NamedKey::ArrowRight | NamedKey::Space => Some(Command::Next),
@@ -109,6 +118,7 @@ pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
                     "o" if shift => Some(Command::OpenPhoto),
                     "o" => Some(Command::OpenFolder),
                     "l" => Some(Command::OpenLibrary),
+                    "r" => Some(Command::Reveal),
                     _ => None,
                 };
             }
@@ -141,11 +151,22 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_backspace_steps_back_and_never_removes() {
+        let key = Key::Named(NamedKey::Backspace);
+        let plain = command_for(&key, ModifiersState::empty());
+        assert_eq!(plain, Some(Command::Previous));
+        let chord = command_for(&key, ModifiersState::SUPER);
+        assert_eq!(chord, Some(Command::Trash));
+        assert!(!Command::Trash.repeats());
+    }
+
+    #[test]
     fn a_chord_never_edits_the_photo() {
-        for text in ["r", "0", "[", "]", ",", ".", "f", "1"] {
+        for text in ["0", "[", "]", ",", ".", "f", "1"] {
             assert_eq!(character(text, ModifiersState::SUPER), None, "{text}");
             assert_eq!(character(text, ModifiersState::CONTROL), None, "{text}");
         }
+        assert_eq!(character("r", ModifiersState::SUPER), Some(Command::Reveal));
         assert_eq!(character("e", ModifiersState::SUPER), Some(Command::Export));
         assert_eq!(character("e", ModifiersState::empty()), None);
     }

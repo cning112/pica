@@ -18,7 +18,7 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | **Browse** | | | | |
 | B1 | step through photos without waiting | 1.0 | pass | except held-key Display P3 photos |
 | B2 | see added and removed files without reopening | 1.0 | pass | folders only; reopen Apple Photos to see its changes |
-| B3 | move a photo to the Trash, or reveal it in Finder | 1.0 | missing | |
+| B3 | move a photo to the Trash, or reveal it in Finder | 1.0 | unverified | moving to the Trash tried; what Finder shows on reveal not yet seen |
 | B4 | see a photo's date, camera and size | decide | missing | |
 | B5 | browse thumbnails | decide | missing | |
 | **View** | | | | |

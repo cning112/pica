@@ -80,6 +80,7 @@ crates/
     src/gallery.rs           open photos, cursor, natural sort
     src/scan.rs              recursive folder walk and what it skipped
     src/watch.rs             change events for the open folder
+    src/files.rs             system trash and file manager
     src/failures.rs          which photos failed to decode
     src/platform.rs          what each platform adds; where data lives
     src/folder_library.rs    a folder posing as a library, for tests

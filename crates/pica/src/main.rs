@@ -13,6 +13,7 @@ mod commands;
 mod diagnostics;
 mod exports;
 mod failures;
+mod files;
 mod folder_library;
 mod gallery;
 mod gpu;
@@ -111,6 +112,8 @@ fn print_help() {
          Cmd/Ctrl+O              open a folder (add Shift: a photo)\n  \
          Cmd+L                   open Apple Photos\n  \
          Cmd/Ctrl+E              export an edited copy\n  \
+         Cmd/Ctrl+R              show the photo in the file manager\n  \
+         Cmd+Delete / Delete     move the photo to the Trash\n  \
          Ctrl+Cmd+F or F11       full screen\n  \
          ?                       show shortcuts\n  \
          Esc                     close shortcuts, leave full screen, quit\n\n\

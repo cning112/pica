@@ -259,6 +259,13 @@ fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
+/// What the writer thread is asked to do, in order.
+enum Message {
+    Write(WriteJob),
+    /// Answer once everything queued before this has been dealt with.
+    Wait(Sender<()>),
+}
+
 /// A serialized write request for the background persister.
 struct WriteJob {
     image: PathBuf,
@@ -283,7 +290,7 @@ pub type FailureWaker = Arc<dyn Fn() + Send + Sync>;
 /// safety. It also keeps an in-memory overlay of queued writes so reopening an
 /// image before its write reaches disk cannot read a stale sidecar.
 pub struct SidecarWriter {
-    tx: Option<Sender<WriteJob>>,
+    tx: Option<Sender<Message>>,
     handle: Option<JoinHandle<()>>,
     /// Latest unsaved stack per image (queued, in flight or failed), removed
     /// once durable.
@@ -299,7 +306,7 @@ impl SidecarWriter {
 
     /// Spawns the writer thread; `wake` fires after each failed write.
     pub fn with_waker(wake: FailureWaker) -> Self {
-        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let (tx, rx) = mpsc::channel::<Message>();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let failures = Arc::new(Mutex::new(Vec::new()));
         let worker_pending = Arc::clone(&pending);
@@ -307,7 +314,14 @@ impl SidecarWriter {
         let handle = thread::Builder::new()
             .name("pica-sidecar-writer".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Ok(message) = rx.recv() {
+                    let job = match message {
+                        Message::Write(job) => job,
+                        Message::Wait(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
                     match save_atomic(&job.image, &job.stack) {
                         Ok(()) => {
                             if let Ok(mut pending) = worker_pending.lock() {
@@ -362,11 +376,11 @@ impl SidecarWriter {
         }
 
         let sent = if let Some(tx) = &self.tx {
-            tx.send(WriteJob {
+            tx.send(Message::Write(WriteJob {
                 image: image.clone(),
                 stack,
                 token,
-            })
+            }))
             .is_ok()
         } else {
             false
@@ -381,6 +395,16 @@ impl SidecarWriter {
                 {
                     pending.remove(&image);
                 }
+            }
+        }
+    }
+
+    /// Blocks until every write queued so far has succeeded or failed.
+    pub fn wait(&self) {
+        let (done, finished) = mpsc::channel();
+        if let Some(tx) = &self.tx {
+            if tx.send(Message::Wait(done)).is_ok() {
+                let _ = finished.recv();
             }
         }
     }

@@ -29,6 +29,7 @@ use crate::chrome::Chrome;
 use crate::commands::{command_for, Command};
 use crate::exports::Exports;
 use crate::failures::Failures;
+use crate::files;
 use crate::gallery::{Gallery, Request};
 use crate::gpu::{Gpu, ImageRenderer, TextureCache};
 use crate::platform;
@@ -942,6 +943,51 @@ impl PicaApp {
         }
     }
 
+    /// Moves the current file, and its edits, to the system trash.
+    fn trash_current(&mut self) {
+        let (Some(id), Some(photo)) = (self.gallery.current_id(), self.gallery.current()) else {
+            return;
+        };
+        let Some(path) = photo.file().map(Path::to_path_buf) else {
+            self.show_error("Pictures in Apple Photos can only be removed in Photos.");
+            return;
+        };
+        // Pending edits are written first, so that they go along.
+        self.edit_session.close();
+        match files::move_to_trash(&path, files::system_trash) {
+            Ok(warning) => {
+                self.gallery.remove(id);
+                if self.gallery.is_empty() {
+                    let name = self.folder.as_ref().map(|folder| folder.request.name());
+                    self.empty_notice = name.map(|name| format!("No photos left in {name}."));
+                }
+                self.after_navigation();
+                let moved = format!("Moved {} to the Trash.", file_name(&path));
+                match warning {
+                    Some(warning) => self.show_error(format!("{moved} But {warning}")),
+                    None => self.set_status(moved),
+                }
+            }
+            Err(reason) => {
+                self.load_edits_for_current();
+                self.show_error(format!("Could not move to the Trash: {reason}"));
+            }
+        }
+    }
+
+    fn reveal_current(&mut self) {
+        let Some(photo) = self.gallery.current() else {
+            return;
+        };
+        let Some(path) = photo.file() else {
+            self.show_error("This picture is in Apple Photos.");
+            return;
+        };
+        if let Err(error) = files::reveal(path) {
+            self.show_error(format!("Could not show the file: {error}"));
+        }
+    }
+
     fn persist_edits_now(&mut self) {
         self.edit_session.flush_now();
     }
@@ -1258,6 +1304,11 @@ impl PicaApp {
         let mut rotated = 0;
         let mut export = false;
         let mut open = None;
+        let mut file_action = None;
+        let is_file = self
+            .gallery
+            .current()
+            .is_some_and(|photo| photo.file().is_some());
         let mut help = false;
         let empty = self.gallery.is_empty();
         let has_library = self.registry.library().is_some();
@@ -1461,6 +1512,16 @@ impl PicaApp {
                                     .on_hover_text("Save an edited copy (Cmd/Ctrl+E)")
                                     .clicked();
                             });
+                            if is_file {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Show file").clicked() {
+                                        file_action = Some(Command::Reveal);
+                                    }
+                                    if ui.button("Move to Trash").clicked() {
+                                        file_action = Some(Command::Trash);
+                                    }
+                                });
+                            }
                         });
                 });
         }
@@ -1518,6 +1579,9 @@ impl PicaApp {
         }
         if export {
             self.start_export();
+        }
+        if let Some(command) = file_action {
+            self.run(command);
         }
         if let Some(command) = open {
             self.run(command);
@@ -1613,6 +1677,8 @@ impl PicaApp {
             }),
             Command::ResetEdits => self.adjust(|edits| *edits = EditStack::default()),
             Command::Export => self.start_export(),
+            Command::Trash => self.trash_current(),
+            Command::Reveal => self.reveal_current(),
             Command::OpenFolder => self.choose(Choice::Folder),
             Command::OpenPhoto => self.choose(Choice::Photo),
             Command::OpenLibrary => self.open_library(),
@@ -2095,6 +2161,11 @@ fn shortcuts(has_library: bool) -> Vec<(String, &'static str)> {
     } else {
         "Ctrl"
     };
+    let trash = if cfg!(target_os = "macos") {
+        "Cmd+Delete"
+    } else {
+        "Delete"
+    };
     let fullscreen = if cfg!(target_os = "macos") {
         "Ctrl+Cmd+F"
     } else {
@@ -2114,6 +2185,8 @@ fn shortcuts(has_library: bool) -> Vec<(String, &'static str)> {
             "open a folder (with Shift: a photo)",
         ),
         (format!("{command}+E"), "export an edited copy"),
+        (format!("{command}+R"), "show the file"),
+        (trash.to_string(), "move to the Trash"),
         (fullscreen.to_string(), "full screen"),
         ("?".to_string(), "show or hide this list"),
         ("Esc".to_string(), "close, leave full screen, quit"),

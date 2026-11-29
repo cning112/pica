@@ -181,6 +181,14 @@ impl EditSession {
         Ok(stack)
     }
 
+    /// Saves the open image's edits, waits until they are on disk and forgets
+    /// the image, after which nothing more is written beside it. For use before
+    /// the file is moved away.
+    pub fn close(&mut self) {
+        self.open(None);
+        self.writer.wait();
+    }
+
     /// Flushes and joins the writer thread. Safe to call more than once.
     pub fn shutdown(&mut self) {
         self.flush_now();
@@ -372,5 +380,20 @@ mod tests {
         assert!(warning.contains("unreadable"));
         assert!(session.stack().is_identity());
         assert!(!session.is_dirty());
+    }
+
+    #[test]
+    fn closing_leaves_the_edit_on_disk_and_nothing_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("a.jpg");
+        let mut session = EditSession::new(Duration::from_secs(60));
+        session.open(Some(image.clone()));
+        session.stack_mut().exposure_ev = 1.0;
+        session.mark_edited();
+
+        session.close();
+
+        assert_eq!(session.image(), None);
+        assert!(sidecar_path(&image).exists(), "written before returning");
     }
 }

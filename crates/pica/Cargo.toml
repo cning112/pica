@@ -26,6 +26,7 @@ notify.workspace = true
 image.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+trash.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 rfd.workspace = true

@@ -97,6 +97,8 @@ videos are not shown, and only the system photo library can be opened.
 | `Cmd`/`Ctrl` + `O` | open a folder (add `Shift` for a single photo) |
 | `Cmd` + `L` | open Apple Photos (macOS) |
 | `Cmd`/`Ctrl` + `E` | export an edited copy |
+| `Cmd`/`Ctrl` + `R` | show the photo in Finder or the file manager |
+| `Cmd` + `Delete` (macOS), `Delete` | move the photo and its adjustments to the Trash |
 | `Ctrl` + `Cmd` + `F`, `F11` | full screen |
 | `?` | show the shortcuts |
 | `Esc` | close the shortcuts, leave full screen, then quit |
