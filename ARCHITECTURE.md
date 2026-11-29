@@ -261,7 +261,8 @@ SQLite and background compaction when a block exceeds 30% dead bytes.
 ### 5.6 Windowing pragmatism
 
 Borderless (`decorations: false`) dark window with an in-app title bar. Drag the top
-46 px strip to move the window; `Close` / `Esc` / `Cmd+Q` quit; `F11` fullscreen;
+46 px strip to move the window; `Close` / `Cmd+Q` quit; `Esc` steps back and then quits;
+`F11` or `Ctrl+Cmd+F` toggles fullscreen;
 `Cmd+M` minimises. No per-pixel transparent overlay or click-through hit-testing.
 
 ---
@@ -305,7 +306,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 131 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace`: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
   view maths, egui sizing behaviour, gallery sorting, bare-filename resolution,

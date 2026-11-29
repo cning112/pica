@@ -981,7 +981,8 @@ impl PicaApp {
                         .fill(PANEL_BG)
                         .inner_margin(Margin::symmetric(14, 8))
                         .show(ui, |ui| {
-                            ui.set_min_width((screen.width() - 30.0).max(200.0));
+                            // Full width, less the frame's side margins.
+                            ui.set_min_width((screen.width() - 28.0).max(200.0));
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("PICA").strong().size(15.0).color(ACCENT));
                                 ui.add_space(8.0);
