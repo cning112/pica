@@ -17,7 +17,7 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | O6 | view my Apple Photos library | 1.0 | unverified | tried with a stand-in library; PhotoKit itself needs permission that only the owner can give |
 | **Browse** | | | | |
 | B1 | step through photos without waiting | 1.0 | pass | except held-key Display P3 photos |
-| B2 | see added and removed files without reopening | 1.0 | fail | |
+| B2 | see added and removed files without reopening | 1.0 | pass | folders only; reopen Apple Photos to see its changes |
 | B3 | move a photo to the Trash, or reveal it in Finder | 1.0 | missing | |
 | B4 | see a photo's date, camera and size | decide | missing | |
 | B5 | browse thumbnails | decide | missing | |

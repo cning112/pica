@@ -13,12 +13,71 @@ use pica_core::protect::is_photo_library;
 use pica_core::{DecoderRegistry, LibraryItem, Photo};
 
 use crate::prefetch::{self, Heading};
-use crate::scan::{self, Limits, Skipped};
+use crate::scan::{self, Limits, Scan, Skipped, Stamp};
+
+/// What was asked to be opened, checked but not yet read.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// The folder to read.
+    pub root: PathBuf,
+    /// The photo asked for, if a file was.
+    pub selected: Option<PathBuf>,
+    pub limits: Limits,
+}
+
+impl Request {
+    /// A directory means every photo under it; a file means the photos beside
+    /// it, starting there.
+    pub fn new(path: &Path) -> Result<Self> {
+        // Make relative paths absolute without resolving symlinks: a bare
+        // `a.jpg` has an empty parent, and a symlink should be browsed in the
+        // directory containing the link rather than its target.
+        let path = std::path::absolute(path)
+            .with_context(|| format!("could not resolve {}", path.display()))?;
+        if path.is_dir() {
+            if is_photo_library(&path) {
+                bail!(
+                    "Pica can’t open this photo library. Export the pictures you \
+                     want to a folder and open that."
+                );
+            }
+            Ok(Self {
+                root: path,
+                selected: None,
+                limits: Limits::TREE,
+            })
+        } else if path.is_file() {
+            let root = path
+                .parent()
+                .map(Path::to_path_buf)
+                .context("path has no parent directory")?;
+            Ok(Self {
+                root,
+                selected: Some(path),
+                limits: Limits::FOLDER,
+            })
+        } else {
+            bail!("{} does not exist", path.display());
+        }
+    }
+
+    /// Reads the folder. This can take a while.
+    pub fn scan(&self, registry: &DecoderRegistry) -> Result<Scan> {
+        scan::scan(&self.root, registry, self.limits)
+            .with_context(|| format!("could not read {}", self.root.display()))
+    }
+
+    pub fn name(&self) -> String {
+        name_of(&self.root)
+    }
+}
 
 #[derive(Debug)]
 struct Entry {
     id: u64,
     photo: Photo,
+    /// `None` until a scan has looked at the file, and for library pictures.
+    stamp: Option<Stamp>,
 }
 
 #[derive(Debug, Default)]
@@ -39,81 +98,133 @@ impl Gallery {
         Self::default()
     }
 
-    /// Loads every photo under a directory, or those beside a file with that
-    /// file selected, and reports what could not be shown. The gallery is
-    /// unchanged on failure.
-    pub fn load_from(&mut self, path: &Path, registry: &DecoderRegistry) -> Result<Skipped> {
-        // Make relative paths absolute without resolving symlinks: a bare
-        // `a.jpg` has an empty parent, and a symlink should be browsed in the
-        // directory containing the link rather than its target.
-        let path = std::path::absolute(path)
-            .with_context(|| format!("could not resolve {}", path.display()))?;
-        let (dir, selected, limits) = if path.is_dir() {
-            if is_photo_library(&path) {
-                bail!(
-                    "Pica can’t open this photo library. Export the pictures you \
-                     want to a folder and open that."
-                );
-            }
-            (path, None, Limits::TREE)
-        } else if path.is_file() {
-            let parent = path
-                .parent()
-                .map(Path::to_path_buf)
-                .context("path has no parent directory")?;
-            (parent, Some(path), Limits::FOLDER)
-        } else {
-            bail!("{} does not exist", path.display());
-        };
-
-        let found = scan::scan(&dir, registry, limits)
-            .with_context(|| format!("could not read {}", dir.display()))?;
+    /// Shows the photos a scan found, and reports what could not be shown. The
+    /// gallery is unchanged on failure.
+    pub fn open(&mut self, request: &Request, found: Scan) -> Result<Skipped> {
         if found.photos.is_empty() {
-            let mut message = format!("No photos to show in {}.", name_of(&dir));
+            let mut message = format!("No photos to show in {}.", request.name());
             if let Some(summary) = found.skipped.summary() {
                 message = format!("{message} {summary}");
             }
             bail!(message);
         }
-
-        let index = selected
+        let index = request
+            .selected
             .as_ref()
-            .and_then(|selected| found.photos.iter().position(|photo| photo == selected))
+            .and_then(|selected| {
+                found
+                    .photos
+                    .iter()
+                    .position(|found| &found.path == selected)
+            })
             .unwrap_or(0);
-
-        self.replace(found.photos.into_iter().map(Photo::File), index);
-        self.root = Some(dir);
+        let photos = found
+            .photos
+            .into_iter()
+            .map(|found| (Photo::File(found.path), Some(found.stamp)));
+        self.replace(photos, index);
+        self.root = Some(request.root.clone());
         self.heading = Heading::Forward;
         Ok(found.skipped)
+    }
+
+    /// Shows the one file asked for, ahead of the scan that finds the rest.
+    pub fn open_file(&mut self, root: &Path, file: PathBuf) {
+        self.replace(std::iter::once((Photo::File(file), None)), 0);
+        self.root = Some(root.to_path_buf());
+        self.heading = Heading::Forward;
+    }
+
+    /// Brings the list up to date with a new scan of the same folder. A photo
+    /// that is still there keeps its identifier, unless its file was rewritten.
+    /// The current photo stays current; if it has gone, the next one that is
+    /// still there takes its place. Returns whether anything changed.
+    pub fn refresh(&mut self, found: Scan) -> bool {
+        let old: HashMap<&Path, (u64, Option<Stamp>)> = self
+            .entries
+            .iter()
+            .filter_map(|entry| Some((entry.photo.file()?, (entry.id, entry.stamp))))
+            .collect();
+        let mut changed = found.photos.len() != self.entries.len();
+        let mut next_id = self.next_id;
+        let entries: Vec<Entry> = found
+            .photos
+            .into_iter()
+            .map(|found| {
+                let kept = old
+                    .get(found.path.as_path())
+                    .filter(|(_, stamp)| stamp.is_none_or(|stamp| stamp == found.stamp))
+                    .map(|(id, _)| *id);
+                let id = kept.unwrap_or_else(|| {
+                    changed = true;
+                    next_id += 1;
+                    next_id
+                });
+                Entry {
+                    id,
+                    photo: Photo::File(found.path),
+                    stamp: Some(found.stamp),
+                }
+            })
+            .collect();
+        let places: HashMap<&Path, usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(place, entry)| Some((entry.photo.file()?, place)))
+            .collect();
+        // The current photo, else the nearest after it, else the nearest before.
+        let index = self
+            .entries
+            .iter()
+            .skip(self.index)
+            .chain(self.entries.iter().take(self.index).rev())
+            .find_map(|entry| places.get(entry.photo.file()?).copied())
+            .unwrap_or(0);
+        changed |= entries
+            .iter()
+            .map(|entry| entry.id)
+            .ne(self.entries.iter().map(|entry| entry.id));
+
+        self.next_id = next_id;
+        self.entries = entries;
+        self.index = index;
+        self.index_positions();
+        changed
     }
 
     /// Shows a photo library, given oldest first, starting at the newest.
     pub fn show_library(&mut self, items: Vec<LibraryItem>) {
         let newest = items.len().saturating_sub(1);
-        self.replace(items.into_iter().map(Photo::Library), newest);
+        let photos = items.into_iter().map(|item| (Photo::Library(item), None));
+        self.replace(photos, newest);
         self.root = None;
         // From the newest, the way to go is back.
         self.heading = Heading::Backward;
     }
 
     /// Swaps in a new list; every photo gets a fresh identifier.
-    fn replace(&mut self, photos: impl Iterator<Item = Photo>, index: usize) {
+    fn replace(&mut self, photos: impl Iterator<Item = (Photo, Option<Stamp>)>, index: usize) {
         self.entries = photos
-            .map(|photo| {
+            .map(|(photo, stamp)| {
                 self.next_id += 1;
                 Entry {
                     id: self.next_id,
                     photo,
+                    stamp,
                 }
             })
             .collect();
+        self.index = index;
+        self.index_positions();
+    }
+
+    fn index_positions(&mut self) {
         self.positions = self
             .entries
             .iter()
             .enumerate()
             .map(|(position, entry)| (entry.id, position))
             .collect();
-        self.index = index;
     }
 
     /// The current photo's path below the opened folder, or its library name.
@@ -291,6 +402,107 @@ mod tests {
         assert_eq!(natural_cmp("a2", "a10"), Ordering::Less);
         assert_eq!(natural_cmp("2", "10"), Ordering::Less);
         assert_eq!(natural_cmp("A", "a"), Ordering::Equal);
+    }
+
+    impl Gallery {
+        /// Opens a path the way the app does, on this thread.
+        fn load_from(&mut self, path: &Path, registry: &DecoderRegistry) -> Result<Skipped> {
+            let request = Request::new(path)?;
+            let found = request.scan(registry)?;
+            self.open(&request, found)
+        }
+
+        fn rescan(&mut self, registry: &DecoderRegistry) -> bool {
+            let request = Request::new(&self.root.clone().unwrap()).unwrap();
+            self.refresh(request.scan(registry).unwrap())
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.photos().map(Photo::name).collect()
+        }
+    }
+
+    fn folder(names: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_rescan_picks_up_changes_and_keeps_the_place() {
+        let dir = folder(&["a.jpg", "b.jpg", "c.jpg"]);
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        gallery.load_from(dir.path(), &registry).unwrap();
+        gallery.next();
+        let current = gallery.current_id();
+        assert!(!gallery.rescan(&registry), "nothing changed");
+
+        fs::write(dir.path().join("0.jpg"), b"x").unwrap();
+        assert!(gallery.rescan(&registry));
+
+        assert_eq!(gallery.names(), ["0.jpg", "a.jpg", "b.jpg", "c.jpg"]);
+        assert_eq!(gallery.current_id(), current);
+        assert_eq!(gallery.index(), 2);
+    }
+
+    #[test]
+    fn removing_the_current_photo_moves_to_its_neighbour() {
+        let dir = folder(&["a.jpg", "b.jpg", "c.jpg"]);
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        gallery.load_from(dir.path(), &registry).unwrap();
+        gallery.next();
+
+        fs::remove_file(dir.path().join("b.jpg")).unwrap();
+        gallery.rescan(&registry);
+        assert_eq!(gallery.current().unwrap().name(), "c.jpg");
+
+        fs::remove_file(dir.path().join("c.jpg")).unwrap();
+        gallery.rescan(&registry);
+        assert_eq!(gallery.current().unwrap().name(), "a.jpg");
+
+        fs::remove_file(dir.path().join("a.jpg")).unwrap();
+        gallery.rescan(&registry);
+        assert!(gallery.is_empty());
+        assert_eq!(gallery.current_id(), None);
+
+        fs::write(dir.path().join("d.jpg"), b"x").unwrap();
+        assert!(gallery.rescan(&registry));
+        assert_eq!(gallery.current().unwrap().name(), "d.jpg");
+    }
+
+    #[test]
+    fn a_rewritten_file_gets_a_new_identifier() {
+        let dir = folder(&["a.jpg", "b.jpg"]);
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        gallery.load_from(dir.path(), &registry).unwrap();
+        let before = gallery.current_id().unwrap();
+
+        fs::write(dir.path().join("a.jpg"), b"longer than before").unwrap();
+
+        assert!(gallery.rescan(&registry));
+        assert_ne!(gallery.current_id(), Some(before));
+        assert!(gallery.photo(before).is_none());
+    }
+
+    #[test]
+    fn a_file_shown_ahead_of_its_folder_keeps_its_identifier() {
+        let dir = folder(&["a.jpg", "b.jpg"]);
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        let request = Request::new(&dir.path().join("b.jpg")).unwrap();
+        gallery.open_file(&request.root, request.selected.clone().unwrap());
+        let shown = gallery.current_id();
+
+        assert!(gallery.refresh(request.scan(&registry).unwrap()));
+
+        assert_eq!(gallery.len(), 2);
+        assert_eq!(gallery.current_id(), shown);
+        assert_eq!(gallery.index(), 1);
     }
 
     /// The prefetch window as positions in the list.

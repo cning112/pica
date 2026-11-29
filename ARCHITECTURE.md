@@ -79,6 +79,7 @@ crates/
     src/view.rs              fit / cursor-anchored zoom / pan clamp
     src/gallery.rs           open photos, cursor, natural sort
     src/scan.rs              recursive folder walk and what it skipped
+    src/watch.rs             change events for the open folder
     src/failures.rs          which photos failed to decode
     src/platform.rs          what each platform adds; where data lives
     src/folder_library.rs    a folder posing as a library, for tests
@@ -102,7 +103,8 @@ controls, expiring a message, saving edits) or a repaint egui asked for.
 
 ```mermaid
 flowchart LR
-    FS[(Filesystem)] -->|scan_directory| G[Gallery]
+    FS[(Filesystem)] -->|background scan| G[Gallery]
+    FS -->|change events| G
     G -->|navigate| P[Prefetch window<br/>3 ahead, 1 behind]
     P -->|DecodeTask + AtomicBool| Q[Priority heap]
     Q --> W[Decode workers<br/>2–6 threads]
@@ -302,7 +304,10 @@ Borderless (`decorations: false`) dark window with an in-app title bar. Drag the
 
 | Thread | Responsibility |
 |---|---|
-| winit/main | folder scan, input, egui, GPU submit/present, cache bookkeeping |
+| winit/main | input, egui, GPU submit/present, cache bookkeeping |
+| `pica-scan` (per scan) | folder walk |
+| `pica-library` | listing the photo library |
+| watcher (`notify`) | filesystem events for the open folder |
 | `pica-decode-N` (2–6) | header parse, decode, orientation, ICC, result send |
 | `pica-sidecar-writer` | atomic JSON writes and fsync |
 | `pica-export` (per export) | full decode, bake, encode, write |
@@ -338,9 +343,10 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 9. Deliberate decisions / limitations
 
-* **One path per launch / drag-and-drop.** Folders are scanned directly, on the UI
-  thread, with a bounded walk
-  ([ADR-0013](docs/adr/0013-open-folders-recursively-and-explain.md)).
+* **One path per launch / drag-and-drop.** Folders are scanned in the background with a
+  bounded walk ([ADR-0013](docs/adr/0013-open-folders-recursively-and-explain.md)) and
+  watched for changes
+  ([ADR-0020](docs/adr/0020-follow-the-folder-from-a-background-scan.md)).
 * **No database in Phase 1.** A directory scan is fast enough for MVP and makes the
   viewer usable immediately; Phase 3a introduces the index without changing the UI API.
 * **Crop rect is in the sidecar and shader but has no drag handles.** Exposure, contrast
@@ -357,7 +363,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
 * **Remaining perf work:** Display P3 photos still miss the sharp target when an arrow
-  key is held; background folder scanning; a thumbnail cache.
+  key is held; a thumbnail cache.
 
 ---
 

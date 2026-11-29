@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use pica_core::formats::extension_of;
 use pica_core::protect::is_photo_library;
@@ -88,10 +89,23 @@ impl Skipped {
     }
 }
 
-#[derive(Debug, Default)]
+/// Enough about a file to notice that it was rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub path: PathBuf,
+    pub stamp: Stamp,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Scan {
     /// Folder by folder, each in natural name order.
-    pub photos: Vec<PathBuf>,
+    pub photos: Vec<Found>,
     pub skipped: Skipped,
 }
 
@@ -140,9 +154,16 @@ pub fn scan(root: &Path, registry: &DecoderRegistry, limits: Limits) -> io::Resu
                 } else if limits.depth > 0 {
                     subfolders.push(path);
                 }
-            } else if path.is_file() {
+            } else if let Ok(metadata) = fs::metadata(&path) {
+                if !metadata.is_file() {
+                    continue;
+                }
                 if registry.supports(&path) {
-                    found.photos.push(path);
+                    let stamp = Stamp {
+                        length: metadata.len(),
+                        modified: metadata.modified().ok(),
+                    };
+                    found.photos.push(Found { path, stamp });
                 } else {
                     found.skipped.count_unsupported(&path);
                 }
@@ -155,7 +176,7 @@ pub fn scan(root: &Path, registry: &DecoderRegistry, limits: Limits) -> io::Resu
         }
     }
 
-    found.photos.sort_by(|a, b| tree_order(a, b));
+    found.photos.sort_by(|a, b| tree_order(&a.path, &b.path));
     Ok(found)
 }
 
@@ -207,8 +228,8 @@ mod tests {
         let photos = found
             .photos
             .iter()
-            .map(|path| {
-                let relative = path.strip_prefix(root).unwrap();
+            .map(|found| {
+                let relative = found.path.strip_prefix(root).unwrap();
                 relative.to_string_lossy().replace('\\', "/")
             })
             .collect();

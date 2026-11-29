@@ -22,8 +22,9 @@ cargo run -p pica-core --example make_samples
 What works:
 
 * borderless dark window, drag the top strip to move, `Close`/`Esc` to quit;
-* recursive folder scan with natural sorting and a report of what was skipped, system open
-  dialog, drag-and-drop, keyboard navigation;
+* recursive background folder scan, kept up to date as files change, with natural sorting
+  and a report of what was skipped; system open dialog, drag-and-drop, keyboard
+  navigation;
 * controls that hide when idle, a shortcut sheet, drawing only on change;
 * decode failures shown on their own photo; refused writes over unreadable sidecars and
   inside photo libraries; a log file and panic report; a macOS app bundle;
@@ -147,9 +148,7 @@ journey it describes. Notes for what is left:
 * **Crop handles.** Data model, shader, sizing and export already support crop.
 * **GPU robustness.** Device loss and out-of-memory are not handled; the device is
   created with default limits, so images wider than 8192 px are downscaled for upload.
-* **Library** (Phase 3a, below), which also covers rescanning the open folder: new
-  files, including exports, appear only after reopening it. The scan runs on the UI
-  thread, bounded to 100,000 entries.
+* **Library** (Phase 3a, below).
 * **Memory.** Several very large non-JPEG files decode at full size concurrently, so
   peak memory can reach gigabytes.
 

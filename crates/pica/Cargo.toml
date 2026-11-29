@@ -22,6 +22,7 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 pollster.workspace = true
 lru.workspace = true
+notify.workspace = true
 image.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

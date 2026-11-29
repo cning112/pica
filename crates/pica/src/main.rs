@@ -21,6 +21,7 @@ mod prefetch;
 mod scan;
 mod selftest;
 mod view;
+mod watch;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

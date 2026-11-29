@@ -17,8 +17,9 @@ never rewritten. It contains no code or assets from Picasa.
 
 ## Features
 
-* **Opens whole folders.** Subfolders are included, and Pica says what it had to skip
-  (AVIF, RAW, photo libraries, and HEIC outside macOS).
+* **Opens whole folders.** Subfolders are included, new and removed files show up as they
+  happen, and Pica says what it had to skip (AVIF, RAW, photo libraries, and HEIC outside
+  macOS).
 * **The photo comes first.** Controls appear when the pointer moves and then get out of the
   way. Press `?` for the shortcuts.
 * **Fast folder browsing.** The current photo and two on each side are decoded and uploaded
