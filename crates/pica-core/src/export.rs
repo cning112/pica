@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::error::{check_cancelled, PicaError, Result};
 use crate::formats::{extension_of, require_decoder, DecoderRegistry};
 use crate::image_buf::ImageBuf;
-use crate::metadata::{build_app1_segment, exif_for_export, read_jpeg_exif_payload};
+use crate::metadata::{build_app1_segment, exif_for_export, read_exif_payload};
 use crate::protect::check_writable_beside;
 use crate::sidecar::EditStack;
 
@@ -38,12 +38,13 @@ pub fn export(
     let image = bake(image, edits);
     check_cancelled(cancel)?;
 
+    // Photographs are written as JPEG; everything else keeps every pixel.
     let jpeg = matches!(
         extension_of(source).as_deref(),
-        Some("jpg" | "jpeg" | "jpe" | "jfif")
+        Some("jpg" | "jpeg" | "jpe" | "jfif" | "heic" | "heif")
     );
     let bytes = if jpeg {
-        let exif = read_jpeg_exif_payload(source)?
+        let exif = read_exif_payload(source)?
             .and_then(|tiff| exif_for_export(&tiff, image.dimensions(), !edits.crop.is_full()));
         encode_jpeg(&image, exif.as_deref())?
     } else {

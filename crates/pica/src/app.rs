@@ -29,6 +29,7 @@ use crate::exports::Exports;
 use crate::failures::Failures;
 use crate::gallery::Gallery;
 use crate::gpu::{Gpu, ImageRenderer, TextureCache};
+use crate::platform;
 use crate::prefetch::{self, CachedCopy};
 use crate::view::{self, ViewState};
 
@@ -160,7 +161,7 @@ impl PicaApp {
         let egui_ctx = egui::Context::default();
         configure_egui(&egui_ctx);
 
-        let registry = Arc::new(DecoderRegistry::new_default());
+        let registry = Arc::new(platform::decoders());
         let mut gallery = Gallery::empty();
         let mut status = None;
         let mut empty_notice = None;

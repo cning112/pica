@@ -19,9 +19,10 @@ pub use jpeg::JpegFormat;
 pub use raster::RasterFormat;
 
 /// Largest frame that will be allocated.
-const MAX_DECODE_PIXELS: u64 = 120_000_000;
+pub const MAX_DECODE_PIXELS: u64 = 120_000_000;
 
-fn check_size(width: u32, height: u32, limit: u64) -> Result<()> {
+/// Refuses images that would take unreasonable memory (ADR-0003).
+pub fn check_size(width: u32, height: u32, limit: u64) -> Result<()> {
     let pixels = u64::from(width) * u64::from(height);
     if pixels > limit {
         return Err(PicaError::Invalid(format!(

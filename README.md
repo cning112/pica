@@ -17,20 +17,21 @@ never rewritten. It contains no code or assets from Picasa.
 ## Features
 
 * **Opens whole folders.** Subfolders are included, and Pica says what it had to skip
-  (HEIC, AVIF, RAW, photo libraries).
+  (AVIF, RAW, photo libraries, and HEIC outside macOS).
 * **The photo comes first.** Controls appear when the pointer moves and then get out of the
   way. Press `?` for the shortcuts.
 * **Fast folder browsing.** The current photo and two on each side are decoded and uploaded
   ahead of time. An embedded thumbnail appears first, then a version sized for the window;
   full resolution is decoded only when you zoom in.
-* **Common formats.** JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, with transparency
-  shown over a checkerboard. JPEG is the fastest, since it can be decoded at reduced size.
+* **Common formats.** JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, plus HEIC on
+  macOS, with transparency shown over a checkerboard.
 * **Correct colour and geometry.** Embedded ICC profiles (such as Display P3) are converted
   to sRGB, adjustments run in linear light, and all eight EXIF orientations are honoured.
 * **Non-destructive edits.** Exposure, contrast and rotation are saved next to the photo in
   `photo.jpg.sidecar.json`, written atomically. Your photo is never modified.
-* **Export.** `Cmd`/`Ctrl` + `E` writes `photo-edited.jpg` (or `.png`) beside the original
-  with the edits applied, keeping EXIF data for JPEGs. Nothing is overwritten.
+* **Export.** `Cmd`/`Ctrl` + `E` writes `photo-edited.jpg` (JPEG and HEIC sources) or
+  `.png` beside the original with the edits applied, keeping EXIF data for the former.
+  Nothing is overwritten.
 * **Robust against bad files.** A corrupt file says why on its own page without stopping
   the viewer. Decodes over 120 megapixels and files over 250 megapixels are refused.
 * **Careful with your files.** Pica won't overwrite a sidecar it can't read, and writes
@@ -100,7 +101,7 @@ computer.
 
 ## Not there yet
 
-HEIC, AVIF and camera RAW, a thumbnail grid and library, crop handles (the
+AVIF and camera RAW, a thumbnail grid and library, crop handles (the
 data model, renderer and export already support crop), wide-gamut output,
 and packaged releases. [HANDOFF.md](HANDOFF.md) tracks the plan.
 
@@ -128,6 +129,7 @@ what the shader draws.
 | Path | Contents |
 |---|---|
 | `crates/pica-core` | decoding, EXIF/ICC, caches, decode queue, edit sidecars (no GPU or window dependency) |
+| `crates/pica-apple` | the macOS frameworks, behind safe interfaces; the only crate with `unsafe` code |
 | `crates/pica` | window, renderer, overlay UI, navigation, prefetch policy |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | goals, invariants and module map |
 | [`docs/adr/`](docs/adr) | design decisions and their reasons |

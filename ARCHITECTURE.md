@@ -34,6 +34,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | GPU | `wgpu` 30, WGSL |
 | Overlay UI | `egui` 0.37 + `egui-wgpu` + `egui-winit` |
 | JPEG | `jpeg-decoder` 0.3 (DCT shrink-on-load: 1/8, 1/4, 1/2, 1) |
+| HEIC (macOS) | ImageIO through `objc2` bindings, in `pica-apple` |
 | Other raster formats | `image` 0.25, averaged down ([ADR-0008](docs/adr/0008-raster-formats-through-the-image-crate.md)) |
 | EXIF | `kamadak-exif` + a small TIFF walker for IFD1 thumbnails |
 | Colour | `qcms` 0.3 |
@@ -64,6 +65,9 @@ crates/
     src/edit_session.rs      binds edits to their image; debounce + flush policy
     src/export.rs            bakes edits into a new JPEG/PNG file
     src/protect.rs           where writing is refused
+  pica-apple/                macOS frameworks behind safe interfaces
+    src/imageio.rs           HEIC through ImageIO
+    src/bitmap.rs            CGImage → sRGB RGBA8
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
@@ -73,6 +77,7 @@ crates/
     src/gallery.rs           open photos, cursor, natural sort
     src/scan.rs              recursive folder walk and what it skipped
     src/failures.rs          which photos failed to decode
+    src/platform.rs          what each platform adds
     src/chrome.rs            when overlay controls are visible
     src/commands.rs          commands and their key bindings
     src/diagnostics.rs       log file and panic report
@@ -342,7 +347,9 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 * **Display P3 output** is future work; P3 input is converted to sRGB.
 * **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
   previews are decoded on demand rather than stored.
-* **No HEIC, AVIF or RAW.** The `FormatDecoder` registry is where they would be added.
+* **HEIC on macOS only**, through ImageIO
+  ([ADR-0017](docs/adr/0017-apple-frameworks-in-their-own-crate.md)). No AVIF or RAW; the
+  `FormatDecoder` registry is where they would be added.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
 * **Remaining perf work:** Display P3 photos still miss the sharp target when an arrow
@@ -367,6 +374,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 | 3a | Virtualized thumbnail grid | not started |
 | 3b | 128 MB WebP thumbnail packs + compaction | not started |
 | 3b | PNG/GIF/WebP/BMP/TIFF decoding | done |
-| 3b | HEIC/AVIF/RAW decoders | not started |
+| 3b | HEIC decoding (macOS) | done |
+| 3b | AVIF/RAW decoders | not started |
 | 3b | macOS Photos (PhotoKit, read-only source) | not started |
 | – | Display P3 output | not started |

@@ -29,6 +29,9 @@ wgpu.workspace = true
 winit.workspace = true
 rfd.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+pica-apple = { path = "../pica-apple" }
+
 [dev-dependencies]
 image.workspace = true
 tempfile = "3"

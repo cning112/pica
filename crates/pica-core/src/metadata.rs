@@ -41,12 +41,23 @@ pub struct ExifThumbnail {
     pub orientation: u16,
 }
 
+/// The TIFF-structured EXIF block of a file, whether it is a JPEG or a
+/// container such as HEIC. Missing or malformed EXIF yields `Ok(None)`.
+pub fn read_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
+    if let Some(payload) = read_jpeg_exif_payload(path)? {
+        return Ok(Some(payload));
+    }
+    let file = File::open(path).map_err(|e| PicaError::io(path, e))?;
+    let found = exif::Reader::new().read_from_container(&mut BufReader::new(file));
+    Ok(found.ok().map(|found| found.buf().to_vec()))
+}
+
 /// Scans a JPEG file's header segments and returns the TIFF/EXIF payload.
 ///
 /// Only the header is read (the scan stops at SOS), so this is cheap even for
 /// large images. Missing or malformed EXIF yields `Ok(None)`; an I/O failure is
 /// reported so the caller can distinguish "no metadata" from "unreadable file".
-pub fn read_jpeg_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_jpeg_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = File::open(path).map_err(|e| PicaError::io(path, e))?;
     let mut reader = BufReader::new(file);
 

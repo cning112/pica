@@ -12,12 +12,12 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{bail, Context, Result};
 use pica_core::decode::DecodeLevel;
 use pica_core::export::bake;
-use pica_core::{CropRect, DecodeTarget, DecoderRegistry, EditStack, ImageBuf};
+use pica_core::{CropRect, DecodeTarget, EditStack, ImageBuf};
 
 use crate::gpu::ImageRenderer;
 
 pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
-    let registry = DecoderRegistry::new_default();
+    let registry = crate::platform::decoders();
     let decoder = registry
         .decoder_for(image_path)
         .with_context(|| format!("unsupported format: {}", image_path.display()))?;

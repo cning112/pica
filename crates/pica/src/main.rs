@@ -15,6 +15,7 @@ mod exports;
 mod failures;
 mod gallery;
 mod gpu;
+mod platform;
 mod prefetch;
 mod scan;
 mod selftest;

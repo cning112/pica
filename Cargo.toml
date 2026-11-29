@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pica-core", "crates/pica"]
+members = ["crates/pica-apple", "crates/pica-core", "crates/pica"]
 
 [workspace.package]
 version = "0.1.0"
