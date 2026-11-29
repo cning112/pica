@@ -1,8 +1,11 @@
 //! The winit/wgpu application: window lifecycle, input, decode orchestration,
 //! GPU uploads and the egui overlay.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -27,6 +30,12 @@ use crate::gpu::{Gpu, ImageRenderer, TextureCache};
 use crate::prefetch::{self, CachedCopy};
 use crate::view::{self, ViewState};
 
+#[derive(Debug, Clone, Copy)]
+enum Choice {
+    Folder,
+    Photo,
+}
+
 /// Slider changes settle for this long before touching the disk.
 const SIDECAR_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_TTL: Duration = Duration::from_secs(6);
@@ -39,13 +48,15 @@ const ACCENT: Color32 = Color32::from_rgb(242, 185, 92);
 const MUTED: Color32 = Color32::from_rgb(150, 150, 160);
 const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 18, 235);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum UserEvent {
     DecodeReady,
     /// A sidecar write failed on the writer thread.
     SaveFailed,
     /// An export thread has a result to collect.
     ExportFinished,
+    /// The open dialog closed, with a choice unless it was cancelled.
+    Chosen(Option<PathBuf>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,6 +136,7 @@ pub struct PicaApp {
     failures: Failures,
     /// Why nothing is open, shown until something is.
     empty_notice: Option<String>,
+    dialog_open: bool,
 }
 
 impl PicaApp {
@@ -196,6 +208,7 @@ impl PicaApp {
             exports: Exports::default(),
             failures: Failures::default(),
             empty_notice,
+            dialog_open: false,
         }
     }
 
@@ -895,6 +908,7 @@ impl PicaApp {
         let mut edited = false;
         let mut rotated = 0;
         let mut export = false;
+        let mut open = None;
 
         let title = self
             .gallery
@@ -982,12 +996,20 @@ impl PicaApp {
                             );
                             ui.add_space(10.0);
                         }
-                        ui.label(RichText::new("Drop a folder or an image here").size(17.0));
-                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            // Centred by hand: a horizontal row starts at the left.
+                            ui.add_space((ui.available_width() - 250.0).max(0.0) / 2.0);
+                            if ui.button("Open folder…").clicked() {
+                                open = Some(Command::OpenFolder);
+                            }
+                            if ui.button("Open photo…").clicked() {
+                                open = Some(Command::OpenPhoto);
+                            }
+                        });
+                        ui.add_space(8.0);
                         ui.label(
-                            RichText::new("or launch:  pica /path/to/photos")
-                                .monospace()
-                                .size(12.0)
+                            RichText::new("or drop a folder or photo here")
+                                .size(13.0)
                                 .color(MUTED),
                         );
                     });
@@ -1136,6 +1158,9 @@ impl PicaApp {
         if export {
             self.start_export();
         }
+        if let Some(command) = open {
+            self.run(command);
+        }
     }
 
     fn run(&mut self, command: Command) {
@@ -1192,6 +1217,8 @@ impl PicaApp {
             }),
             Command::ResetEdits => self.adjust(|edits| *edits = EditStack::default()),
             Command::Export => self.start_export(),
+            Command::OpenFolder => self.choose(Choice::Folder),
+            Command::OpenPhoto => self.choose(Choice::Photo),
             Command::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
             Command::Minimize => {
                 if let Some(window) = &self.window {
@@ -1199,6 +1226,38 @@ impl PicaApp {
                 }
             }
             Command::Escape | Command::Quit => self.quit = true,
+        }
+    }
+
+    /// Shows the system dialog without blocking the event loop; the answer
+    /// arrives as [`UserEvent::Chosen`].
+    fn choose(&mut self, choice: Choice) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if self.dialog_open {
+            return;
+        }
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window.as_ref());
+        // The dialog must be created on this thread; only the wait moves away.
+        let chosen: Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>> = match choice {
+            Choice::Folder => Box::pin(dialog.pick_folder()),
+            Choice::Photo => Box::pin(
+                dialog
+                    .add_filter("Photos", &self.registry.supported_extensions())
+                    .pick_file(),
+            ),
+        };
+        let proxy = self.proxy.clone();
+        let waiting = thread::Builder::new()
+            .name("pica-dialog".into())
+            .spawn(move || {
+                let path = pollster::block_on(chosen).map(|file| file.path().to_path_buf());
+                let _ = proxy.send_event(UserEvent::Chosen(path));
+            });
+        match waiting {
+            Ok(_) => self.dialog_open = true,
+            Err(error) => self.show_error(format!("Could not open the dialog: {error}")),
         }
     }
 
@@ -1281,6 +1340,12 @@ impl ApplicationHandler<UserEvent> for PicaApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Chosen(path) => {
+                self.dialog_open = false;
+                if let Some(path) = path {
+                    self.set_gallery(&path);
+                }
+            }
             UserEvent::DecodeReady => self.drain_decode_results(),
             UserEvent::SaveFailed => self.report_save_failures(),
             UserEvent::ExportFinished => self.report_exports(),

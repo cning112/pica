@@ -20,6 +20,8 @@ pub enum Command {
     ContrastDown,
     ResetEdits,
     Export,
+    OpenFolder,
+    OpenPhoto,
     ToggleFullscreen,
     Escape,
     Minimize,
@@ -31,7 +33,12 @@ impl Command {
     pub fn repeats(self) -> bool {
         !matches!(
             self,
-            Self::Export | Self::ToggleFullscreen | Self::Escape | Self::Quit
+            Self::Export
+                | Self::OpenFolder
+                | Self::OpenPhoto
+                | Self::ToggleFullscreen
+                | Self::Escape
+                | Self::Quit
         )
     }
 }
@@ -56,6 +63,8 @@ pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
                     "q" | "w" => Some(Command::Quit),
                     "m" => Some(Command::Minimize),
                     "e" => Some(Command::Export),
+                    "o" if shift => Some(Command::OpenPhoto),
+                    "o" => Some(Command::OpenFolder),
                     _ => None,
                 };
             }
@@ -94,6 +103,18 @@ mod tests {
         }
         assert_eq!(character("e", ModifiersState::SUPER), Some(Command::Export));
         assert_eq!(character("e", ModifiersState::empty()), None);
+    }
+
+    #[test]
+    fn open_asks_for_a_folder_and_shift_open_for_a_photo() {
+        assert_eq!(
+            character("o", ModifiersState::SUPER),
+            Some(Command::OpenFolder)
+        );
+        assert_eq!(
+            character("O", ModifiersState::CONTROL | ModifiersState::SHIFT),
+            Some(Command::OpenPhoto)
+        );
     }
 
     #[test]

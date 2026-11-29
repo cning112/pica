@@ -158,8 +158,8 @@ impl DecoderRegistry {
     pub fn supported_extensions(&self) -> Vec<String> {
         // Decoders do not enumerate extensions, so probe a representative set.
         const CANDIDATES: &[&str] = &[
-            "jpg", "jpeg", "jpe", "jfif", "png", "webp", "avif", "heic", "heif", "tif", "tiff",
-            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+            "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "avif", "heic", "heif",
+            "tif", "tiff", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
         ];
         CANDIDATES
             .iter()
@@ -219,6 +219,17 @@ pub(crate) fn finish_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_viewable_extension_is_listed() {
+        let registry = DecoderRegistry::new_default();
+        let listed = registry.supported_extensions();
+        for ext in [
+            "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff",
+        ] {
+            assert!(listed.iter().any(|listed| listed == ext), "{ext}");
+        }
+    }
 
     #[test]
     fn extension_matching_is_case_insensitive() {
