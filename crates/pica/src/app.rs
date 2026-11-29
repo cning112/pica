@@ -345,7 +345,7 @@ impl PicaApp {
             return;
         };
         self.planned_fit = Some((current, self.fit_for(current)));
-        let window = self.gallery.window_ids(prefetch::WINDOW_RADIUS);
+        let window = self.gallery.prefetch_window();
         if let Some(decode) = &self.decode {
             decode.cancel_except(&window);
         }
@@ -445,10 +445,7 @@ impl PicaApp {
         }
         let file_id = event.task.file_id;
         let level = event.task.level;
-        if !self
-            .gallery
-            .neighbours_in_window(file_id, prefetch::WINDOW_RADIUS)
-        {
+        if !self.gallery.prefetch_window().contains(&file_id) {
             return;
         }
 

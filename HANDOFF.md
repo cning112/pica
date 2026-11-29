@@ -23,7 +23,7 @@ What works:
 * borderless dark window, drag the top strip to move, `Close`/`Esc` to quit;
 * folder scan with natural sorting, keyboard navigation, drag-and-drop of a file/folder;
 * three-tier decode queue with priority, cancellation and request coalescing;
-* ±2 screen-fit/preview prefetch, with full resolution requested only on zoom;
+* screen-fit/preview prefetch three ahead and one behind, full resolution only on zoom;
 * EXIF orientation, EXIF thumbnails, DCT shrink-on-load;
 * ICC → sRGB (qcms), verified against a real Display P3 profile;
 * CPU 512 MB / 64-entry and GPU 256 MB / 5-entry LRUs;

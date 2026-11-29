@@ -15,7 +15,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | Goal | Target | How Pica gets there |
 |---|---|---|
 | Instant opening | < 10 ms perceived | level-0 EXIF preview + DCT-scaled decode + neighbour prefetch |
-| Instant stepping | 0 ms perceived | `[current-2 .. current+2]` previews precached and pre-uploaded |
+| Instant stepping | 0 ms perceived | neighbours precached and pre-uploaded, mostly ahead |
 | Non-destructive edits | never rewrite originals | per-image `.sidecar.json`, GPU-only adjustments |
 | Crash-safe persistence | no truncated sidecars | temp file → `sync_all` → atomic `rename` |
 | Direct filesystem library | no import step | scan folders, `notify` + reconciliation (Phase 3) |
@@ -80,7 +80,7 @@ colour, caching, sidecars and (soon) indexing can be tested headlessly.
 ```mermaid
 flowchart LR
     FS[(Filesystem)] -->|scan_directory| G[Gallery]
-    G -->|navigate| P[Prefetch window<br/>current ±2]
+    G -->|navigate| P[Prefetch window<br/>3 ahead, 1 behind]
     P -->|DecodeTask + AtomicBool| Q[Priority heap]
     Q --> W[Decode workers<br/>2–6 threads]
     W -->|DecodedFrame| C[CPU LRU<br/>512 MB]
@@ -127,11 +127,12 @@ Three tiers (`DecodeLevel`):
   **satisfies** is coalesced: the work is not restarted. Anything else (a larger window, a
   rotation or crop) replaces and cancels the old request. This is what lets the
   prefetcher re-plan on every step without throwing away a 100 ms screen-fit decode.
-* Workers check the token before decoding, after decoding, and every 64 rows during the
+* Workers check the token before decoding, after decoding, and between row chunks of the
   ICC transform. Results from a flipped token are dropped, never delivered to the UI.
 * **Prefetch policy** (`prefetch.rs`, pure and unit-tested): preview and screen-fit for
-  the current image and all four neighbours in the ±2 window; full resolution only when
-  `zoom > fit`; current and nearest neighbours are submitted first.
+  the current image, three ahead in the direction of travel and one behind
+  ([ADR-0006](docs/adr/0006-prefetch-ahead-of-the-direction-of-travel.md)), submitted in
+  that order; full resolution only when `zoom > fit`.
 * **Cached quality is size-aware**, not just level-aware. Every frame/texture records its
   decoded long edge. A screen-fit copy decoded for a 600 px window is *not* accepted for a
   3800 px window: the planner requests a larger copy, and a same-level-but-larger result
@@ -162,8 +163,8 @@ Memory caps:
 | Single frame guard | 120 MP decoded, 250 MP stored | `jpeg.rs` refuses larger ([ADR-0003](docs/adr/0003-contain-decoder-failures-per-image.md)) |
 
 The current image is protected from texture eviction unless it is the only entry left.
-The five-entry GPU budget deliberately matches the five screen-fit textures (current plus
-the ±2 window), so a step lands on an already-uploaded sharp texture.
+The five-entry GPU budget deliberately matches the five screen-fit textures of the
+prefetch window, so a step lands on an already-uploaded sharp texture.
 
 ### 5.2 Colour-managed GPU pipeline
 
@@ -172,7 +173,8 @@ the ±2 window), so a step lands on an already-uploaded sharp texture.
    with IFD0 — otherwise the decoder falls back to a scaled decode.
 2. **Decode** (`jpeg.rs`): `jpeg-decoder` performs DCT shrink-on-load; output is converted
    to tightly packed RGBA8 (RGB24, L8, L16 and CMYK32 handled).
-3. **Orientation**: `ImageBuf::oriented(1..8)` maps every destination pixel to its source
+3. **Orientation**: `ImageBuf::oriented(1..8)` (parallel, tiled —
+   [ADR-0005](docs/adr/0005-parallel-pixel-stages-before-a-c-codec.md)) maps every destination pixel to its source
    pixel, swapping dimensions for 5–8.
 4. **ICC → sRGB**: `qcms` transforms embedded profiles to sRGB on the CPU, in row chunks
    that observe cancellation. Missing/malformed profiles are treated as sRGB; sRGB
