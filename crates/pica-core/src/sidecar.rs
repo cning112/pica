@@ -8,7 +8,7 @@
 //! operation.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -221,7 +221,7 @@ fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         // Directory fsync is best-effort: some filesystems reject it.
-        if let Ok(dir) = File::open(parent) {
+        if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
     }
