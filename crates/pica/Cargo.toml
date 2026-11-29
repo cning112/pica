@@ -1,10 +1,13 @@
 [package]
 name = "pica"
-description = "Pica — a fast, color-managed desktop photo viewer"
+description = "A fast, colour-managed desktop photo viewer for local folders"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords = ["photo", "image-viewer", "jpeg", "wgpu"]
+categories = ["graphics", "multimedia::images"]
 
 [[bin]]
 name = "pica"

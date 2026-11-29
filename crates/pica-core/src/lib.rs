@@ -1,4 +1,4 @@
-//! Pica core: decoding, metadata, caches, edit sidecars and indexing.
+//! Pica core: decoding, metadata, caches and edit sidecars.
 //!
 //! This crate is deliberately UI-free and GPU-free so its behaviour can be
 //! tested on headless CI machines. The desktop binary lives in `crates/pica`.

@@ -1,10 +1,11 @@
 [package]
 name = "pica-core"
-description = "Decoding, metadata, caching, indexing and non-destructive edit core for Pica"
+description = "Decoding, metadata, caching and non-destructive edit core for Pica"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true

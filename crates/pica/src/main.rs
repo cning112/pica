@@ -97,6 +97,7 @@ fn print_help() {
          F                       fit to window\n  \
          1                       actual pixels (1:1)\n  \
          scroll / pinch          zoom at pointer\n  \
+         + / -                   zoom in / out\n  \
          drag                     pan\n  \
          R / Shift+R             rotate right / left\n  \
          [ ]                     exposure −/+\n  \
