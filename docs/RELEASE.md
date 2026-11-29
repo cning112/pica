@@ -9,9 +9,9 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | # | I can… | 1.0 | Status | Today |
 |---|---|---|---|---|
 | **Open** | | | | |
-| O1 | open a folder that holds its photos in subfolders | 1.0 | unverified | covered by tests; not yet tried in the window |
-| O2 | learn why nothing, or not everything, is shown | 1.0 | unverified | covered by tests; not yet tried in the window |
-| O3 | choose a folder or photo without a terminal | 1.0 | unverified | open dialog added; not yet tried |
+| O1 | open a folder that holds its photos in subfolders | 1.0 | pass | |
+| O2 | learn why nothing, or not everything, is shown | 1.0 | pass | |
+| O3 | choose a folder or photo without a terminal | 1.0 | unverified | the dialog opens; choosing in it not yet tried |
 | O4 | open a photo from Finder with "Open With" | 1.0 | missing | `winit` 0.30 delivers no open-file event |
 | O5 | view HEIC photos | decide | missing | |
 | O6 | view my Apple Photos library | decide | missing | design notes in `HANDOFF.md` |
@@ -27,12 +27,12 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | V3 | resize and maximise the window | 1.0 | unverified | likely impossible to resize on Windows and Linux |
 | V4 | see very large photos at 1:1 | 1.0 | fail | downscaled above 8192 px |
 | **Edit and export** | | | | |
-| E1 | trust that Pica never damages a file it did not create | 1.0 | unverified | refusals covered by tests; not yet tried in the window |
-| E2 | export an edited copy | 1.0 | unverified | covered by tests; button and shortcut not tried |
+| E1 | trust that Pica never damages a file it did not create | 1.0 | pass | damaged sidecars and photo libraries refused |
+| E2 | export an edited copy | 1.0 | pass | run as a command; the button not yet clicked |
 | E3 | crop | decide | missing | everything but the handles exists |
 | E4 | undo an adjustment | 1.0 | missing | "reset" only |
 | **When something goes wrong** | | | | |
-| F1 | see which photo failed, on that photo and nowhere else | 1.0 | unverified | bookkeeping covered by tests; not yet tried in the window |
+| F1 | see which photo failed, on that photo and nowhere else | 1.0 | pass | |
 | F2 | find out why Pica did not start or crashed | 1.0 | fail | no log file; failed startup exits with success |
 | F3 | keep using Pica after the GPU is reset | 1.0 | unverified | device loss is not handled |
 | **Install** | | | | |

@@ -75,6 +75,7 @@ Useful development hooks:
 | Env var | Effect |
 |---|---|
 | `PICA_SMOKE_MS=2500` | exit the real window after N ms (CI/agent smoke test) |
+| `PICA_SMOKE_COMMANDS=next,export` | run commands in the window before the screenshot (names from `commands.rs`) |
 | `PICA_SCREENSHOT=/tmp/ui.png` | after ~400 ms, save the composed frame; renders offscreen when the window is occluded |
 | `RUST_LOG` | `tracing` filter |
 

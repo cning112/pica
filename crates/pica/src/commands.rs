@@ -29,6 +29,40 @@ pub enum Command {
 }
 
 impl Command {
+    /// The command called `name` in a smoke-test script, such as `next` or
+    /// `open-folder`.
+    pub fn named(name: &str) -> Option<Self> {
+        use Command::*;
+        const ALL: &[Command] = &[
+            Previous,
+            Next,
+            First,
+            Last,
+            Fit,
+            ActualPixels,
+            ZoomIn,
+            ZoomOut,
+            RotateRight,
+            RotateLeft,
+            ExposureUp,
+            ExposureDown,
+            ContrastUp,
+            ContrastDown,
+            ResetEdits,
+            Export,
+            OpenFolder,
+            OpenPhoto,
+            ToggleFullscreen,
+            Escape,
+            Minimize,
+            Quit,
+        ];
+        let wanted = name.trim().replace('-', "");
+        ALL.iter()
+            .copied()
+            .find(|command| format!("{command:?}").eq_ignore_ascii_case(&wanted))
+    }
+
     /// Whether holding the key down should keep doing it.
     pub fn repeats(self) -> bool {
         !matches!(
@@ -115,6 +149,13 @@ mod tests {
             character("O", ModifiersState::CONTROL | ModifiersState::SHIFT),
             Some(Command::OpenPhoto)
         );
+    }
+
+    #[test]
+    fn smoke_scripts_name_commands() {
+        assert_eq!(Command::named("next"), Some(Command::Next));
+        assert_eq!(Command::named(" open-folder "), Some(Command::OpenFolder));
+        assert_eq!(Command::named("fly"), None);
     }
 
     #[test]

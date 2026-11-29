@@ -1,6 +1,7 @@
 //! The winit/wgpu application: window lifecycle, input, decode orchestration,
 //! GPU uploads and the egui overlay.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -41,6 +42,8 @@ const SIDECAR_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_TTL: Duration = Duration::from_secs(6);
 /// Re-plan prefetch this long after the last resize event.
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+/// Pause before each scripted smoke command, long enough for a decode.
+const SMOKE_STEP: Duration = Duration::from_millis(350);
 /// Size of a new window, in logical pixels.
 const DEFAULT_WINDOW: LogicalSize<f64> = LogicalSize::new(1280.0, 860.0);
 
@@ -137,6 +140,9 @@ pub struct PicaApp {
     /// Why nothing is open, shown until something is.
     empty_notice: Option<String>,
     dialog_open: bool,
+    /// Commands still to run in a smoke test, and when the next is due.
+    script: VecDeque<Command>,
+    script_due: Instant,
 }
 
 impl PicaApp {
@@ -209,6 +215,8 @@ impl PicaApp {
             failures: Failures::default(),
             empty_notice,
             dialog_open: false,
+            script: smoke_script(),
+            script_due: Instant::now() + SMOKE_STEP,
         }
     }
 
@@ -762,9 +770,12 @@ impl PicaApp {
             &screen,
         );
 
-        let screenshot_ready = self.display.is_some()
-            || self.gallery.is_empty()
-            || self.started.elapsed() >= Duration::from_secs(2);
+        // A script runs first, and its last step gets time to show.
+        let script_done = self.script.is_empty() && Instant::now() >= self.script_due;
+        let screenshot_ready = script_done
+            && (self.display.is_some()
+                || self.gallery.is_empty()
+                || self.started.elapsed() >= Duration::from_secs(2));
         let wants_screenshot = self.screenshot_path.is_some()
             && !self.screenshot_taken
             && self.frames_rendered >= 3
@@ -1537,6 +1548,19 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             return;
         }
 
+        if !self.script.is_empty() {
+            if Instant::now() >= self.script_due {
+                if let Some(command) = self.script.pop_front() {
+                    tracing::info!(?command, "smoke command");
+                    self.script_due = Instant::now() + SMOKE_STEP;
+                    self.run(command);
+                    self.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.script_due));
+            return;
+        }
+
         if let Some(deadline) = self.edit_session.deadline() {
             let now = Instant::now();
             if now >= deadline {
@@ -1570,6 +1594,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             self.request_redraw();
         }
 
+        if self.screenshot_path.is_some() && !self.screenshot_taken {
+            // Nothing else may ask for the frame that gets captured.
+            self.request_redraw();
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(100),
+            ));
+            return;
+        }
+
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
@@ -1581,6 +1614,24 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             decode.shutdown();
         }
     }
+}
+
+/// Commands listed in `PICA_SMOKE_COMMANDS`, separated by commas.
+fn smoke_script() -> VecDeque<Command> {
+    let Ok(script) = std::env::var("PICA_SMOKE_COMMANDS") else {
+        return VecDeque::new();
+    };
+    script
+        .split(',')
+        .filter(|name| !name.trim().is_empty())
+        .filter_map(|name| {
+            let command = Command::named(name);
+            if command.is_none() {
+                tracing::warn!(name, "unknown smoke command");
+            }
+            command
+        })
+        .collect()
 }
 
 fn file_name(path: &Path) -> String {
