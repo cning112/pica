@@ -1,8 +1,8 @@
 # Release checklist
 
 What someone must be able to do before Pica is called production ready
-([ADR-0010](adr/0010-release-bar-is-user-journeys.md)). **1.0** marks the journeys proposed
-as required; **decide** marks those whose scope is open.
+([ADR-0010](adr/0010-release-bar-is-user-journeys.md)). **1.0** marks the journeys
+as required; **decide** marks those whose scope is open, **later** those left out.
 
 Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless noted.
 
@@ -13,8 +13,8 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | O2 | learn why nothing, or not everything, is shown | 1.0 | pass | |
 | O3 | choose a folder or photo without a terminal | 1.0 | unverified | the dialog opens; choosing in it not yet tried |
 | O4 | open a photo from Finder with "Open With" | 1.0 | missing | `winit` 0.30 delivers no open-file event |
-| O5 | view HEIC photos | decide | missing | |
-| O6 | view my Apple Photos library | decide | missing | design notes in `HANDOFF.md` |
+| O5 | view HEIC photos | 1.0 | missing | |
+| O6 | view my Apple Photos library | 1.0 | missing | design notes in `HANDOFF.md` |
 | **Browse** | | | | |
 | B1 | step through photos without waiting | 1.0 | pass | except held-key Display P3 photos |
 | B2 | see added and removed files without reopening | 1.0 | fail | |
@@ -38,4 +38,4 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | F3 | keep using Pica after the GPU is reset | 1.0 | unverified | device loss is not handled |
 | **Install** | | | | |
 | I1 | download Pica and double-click it | 1.0 | unverified | the macOS app builds and launches; only CI artifacts, no published release |
-| I2 | run it without security warnings | 1.0 | missing | needs an Apple developer certificate |
+| I2 | run it without security warnings | later | missing | needs an Apple developer certificate, and there is none |
