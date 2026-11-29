@@ -67,6 +67,8 @@ const FOLDER_SETTLE: Duration = Duration::from_millis(400);
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 /// Pause before each scripted smoke command, long enough for a decode.
 const SMOKE_STEP: Duration = Duration::from_millis(350);
+/// Files dropped this close together were dropped together.
+const SAME_DROP: Duration = Duration::from_millis(300);
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 /// Pointer travel, in logical pixels, that turns a press into a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
@@ -227,6 +229,8 @@ pub struct PicaApp {
     /// Why nothing is open, shown until something is.
     empty_notice: Option<String>,
     dialog_open: bool,
+    /// When files were last dropped on the window.
+    dropped: Option<Instant>,
     /// A thread is listing the photo library.
     listing_library: bool,
     /// Open the library as soon as there is a window.
@@ -315,6 +319,7 @@ impl PicaApp {
             rescan_at: None,
             empty_notice: None,
             dialog_open: false,
+            dropped: None,
             listing_library: false,
             open_library_at_start,
             script: smoke_script(),
@@ -2216,8 +2221,17 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
+            // A dropped selection arrives file by file; the first is shown,
+            // in its folder.
             WindowEvent::DroppedFile(path) => {
-                self.set_gallery(&path);
+                let now = Instant::now();
+                let another = self
+                    .dropped
+                    .replace(now)
+                    .is_some_and(|before| now.duration_since(before) < SAME_DROP);
+                if !another {
+                    self.set_gallery(&path);
+                }
             }
             WindowEvent::Focused(false) => {
                 self.persist_edits_now();
