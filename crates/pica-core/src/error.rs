@@ -59,6 +59,19 @@ impl PicaError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
+
+    /// What went wrong, without the path, for messages that already name the
+    /// file.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                "the file no longer exists".to_string()
+            }
+            Self::Io { source, .. } => source.to_string(),
+            Self::Decode { message, .. } => message.clone(),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Returns `Err(Cancelled)` if the cooperative cancellation flag is set.
@@ -68,5 +81,19 @@ pub fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
         Err(PicaError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_does_not_repeat_the_path() {
+        let decode = PicaError::decode("/photos/a.jpg", "bad marker");
+        assert_eq!(decode.reason(), "bad marker");
+
+        let gone = PicaError::io("/photos/a.jpg", io::ErrorKind::NotFound.into());
+        assert_eq!(gone.reason(), "the file no longer exists");
     }
 }

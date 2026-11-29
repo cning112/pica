@@ -32,7 +32,7 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | E3 | crop | decide | missing | everything but the handles exists |
 | E4 | undo an adjustment | 1.0 | missing | "reset" only |
 | **When something goes wrong** | | | | |
-| F1 | see which photo failed, on that photo and nowhere else | 1.0 | fail | a neighbour's error covers a good photo |
+| F1 | see which photo failed, on that photo and nowhere else | 1.0 | unverified | bookkeeping covered by tests; not yet tried in the window |
 | F2 | find out why Pica did not start or crashed | 1.0 | fail | no log file; failed startup exits with success |
 | F3 | keep using Pica after the GPU is reset | 1.0 | unverified | device loss is not handled |
 | **Install** | | | | |

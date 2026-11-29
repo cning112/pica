@@ -20,6 +20,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::exports::Exports;
+use crate::failures::Failures;
 use crate::gallery::Gallery;
 use crate::gpu::{Gpu, ImageRenderer, TextureCache};
 use crate::prefetch::{self, CachedCopy};
@@ -120,6 +121,7 @@ pub struct PicaApp {
     /// Physical size assumed for the window until the surface exists.
     expected_viewport: (u32, u32),
     exports: Exports,
+    failures: Failures,
 }
 
 impl PicaApp {
@@ -185,6 +187,7 @@ impl PicaApp {
             planned_fit: None,
             expected_viewport: (1, 1),
             exports: Exports::default(),
+            failures: Failures::default(),
         }
     }
 
@@ -272,6 +275,7 @@ impl PicaApp {
                 }
                 self.frames.clear();
                 self.textures.clear();
+                self.failures.clear();
                 self.display = None;
                 self.view.reset();
                 self.load_edits_for_current();
@@ -384,6 +388,9 @@ impl PicaApp {
             return;
         };
         for job in plan {
+            if self.failures.blocks(job.file_id, job.level) {
+                continue;
+            }
             if let Some(path) = self.gallery.path_at(job.file_id) {
                 decode.submit(DecodeTask::new(
                     job.file_id,
@@ -430,7 +437,9 @@ impl PicaApp {
         };
         let frame = self.best_frame_copy(file_id).map(|copy| copy.level);
         let texture = self.textures.cached_copy(&file_id).map(|copy| copy.level);
-        if !prefetch::needs_full_res(self.view.zoom, frame.max(texture)) {
+        if !prefetch::needs_full_res(self.view.zoom, frame.max(texture))
+            || self.failures.blocks(file_id, DecodeLevel::FullRes)
+        {
             return;
         }
         let Some(path) = self.gallery.path_at(file_id) else {
@@ -500,15 +509,17 @@ impl PicaApp {
                 self.request_redraw();
             }
             Err(error) => {
-                if !error.is_cancelled() {
-                    self.show_error(format!(
-                        "{}: {error}",
-                        self.gallery
-                            .path_at(file_id)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| format!("file {file_id}"))
-                    ));
+                if error.is_cancelled() {
+                    return;
                 }
+                tracing::warn!(%error, ?level, "decode failed");
+                let reason = error.reason();
+                // A neighbour's failure waits until that photo is on screen.
+                if level == DecodeLevel::FullRes && self.gallery.current_id() == Some(file_id) {
+                    self.show_error(format!("Cannot show this photo at full size: {reason}"));
+                }
+                self.failures.record(file_id, level, reason);
+                self.request_redraw();
             }
         }
     }
@@ -959,6 +970,30 @@ impl PicaApp {
                                 .color(MUTED),
                         );
                     });
+                });
+        } else if let Some(reason) = self
+            .gallery
+            .current_id()
+            .and_then(|id| self.failures.reason(id))
+        {
+            egui::Area::new(area_id("pica-failure"))
+                .fade_in(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(18, 14))
+                        .show(ui, |ui| {
+                            ui.set_max_width((screen.width() - 80.0).min(520.0));
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("This photo can’t be shown").size(17.0));
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(&title).size(13.0));
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(reason).size(12.0).color(MUTED));
+                            });
+                        });
                 });
         } else if self.display.is_none() {
             egui::Area::new(area_id("pica-loading"))

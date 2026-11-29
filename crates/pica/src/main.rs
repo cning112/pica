@@ -9,6 +9,7 @@
 
 mod app;
 mod exports;
+mod failures;
 mod gallery;
 mod gpu;
 mod prefetch;
