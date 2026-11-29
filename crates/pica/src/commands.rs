@@ -32,6 +32,9 @@ pub enum Command {
     Escape,
     Minimize,
     Quit,
+    /// Destroys the graphics device, to try recovering from it. No key does
+    /// this; smoke scripts name it.
+    LoseGraphics,
 }
 
 impl Command {
@@ -68,6 +71,7 @@ impl Command {
             Escape,
             Minimize,
             Quit,
+            LoseGraphics,
         ];
         let wanted = name.trim().replace('-', "");
         ALL.iter()

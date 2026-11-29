@@ -349,6 +349,8 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   bounded walk ([ADR-0013](docs/adr/0013-open-folders-recursively-and-explain.md)) and
   watched for changes
   ([ADR-0020](docs/adr/0020-follow-the-folder-from-a-background-scan.md)).
+* **A lost GPU device is rebuilt** from the frames in memory
+  ([ADR-0024](docs/adr/0024-rebuild-graphics-after-a-lost-device.md)).
 * **No database in Phase 1.** A directory scan is fast enough for MVP and makes the
   viewer usable immediately; Phase 3a introduces the index without changing the UI API.
 * **Crop rect is in the sidecar and shader but has no drag handles.** Exposure, contrast

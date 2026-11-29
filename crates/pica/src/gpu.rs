@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -22,6 +23,14 @@ pub const BACKDROP: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
+/// Trouble the graphics system reports on its own time.
+pub enum Trouble {
+    /// The device is gone, with everything made from it (ADR-0024).
+    Lost(String),
+    /// Something it was asked to do failed.
+    Error(String),
+}
+
 /// Everything needed to present frames to one window.
 pub struct Gpu {
     pub _instance: wgpu::Instance,
@@ -31,10 +40,17 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
     pub format: wgpu::TextureFormat,
+    /// Set as soon as the device reports itself lost.
+    lost: Arc<AtomicBool>,
 }
 
 impl Gpu {
-    pub fn new(window: Arc<Window>) -> Result<Self> {
+    /// `report` is called, possibly from another thread, when the device is
+    /// lost or an operation on it fails.
+    pub fn new(
+        window: Arc<Window>,
+        report: impl Fn(Trouble) + Send + Sync + 'static,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(window.clone())
@@ -64,6 +80,18 @@ impl Gpu {
             trace: wgpu::Trace::Off,
         }))
         .context("could not create a wgpu device")?;
+
+        let report = Arc::new(report);
+        let lost = Arc::new(AtomicBool::new(false));
+        let (flag, tell) = (lost.clone(), report.clone());
+        device.set_device_lost_callback(move |reason, message| {
+            flag.store(true, Ordering::Release);
+            tell(Trouble::Lost(format!("{reason:?}: {message}")));
+        });
+        // The default handler ends the process.
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            report(Trouble::Error(error.to_string()));
+        }));
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
@@ -114,7 +142,21 @@ impl Gpu {
             queue,
             config,
             format,
+            lost,
         })
+    }
+
+    /// Whether the device has gone. Asking lets it report a loss that is
+    /// pending; `wait` allows it the time to.
+    pub fn is_lost(&self, wait: bool) -> bool {
+        let poll = if wait {
+            wgpu::PollType::wait_indefinitely()
+        } else {
+            wgpu::PollType::Poll
+        };
+        // The answer arrives through the callback, not the result.
+        let _ = self.device.poll(poll);
+        self.lost.load(Ordering::Acquire)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

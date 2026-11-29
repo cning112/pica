@@ -151,7 +151,7 @@ fn main() -> ExitCode {
     match view(args.initial) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            report_failed_start(&format!("{error:#}"), log.as_deref());
+            report_failure(&format!("{error:#}"), log.as_deref());
             ExitCode::FAILURE
         }
     }
@@ -170,8 +170,8 @@ fn view(initial: Initial) -> Result<()> {
 }
 
 /// Someone who started Pica without a terminal only sees a dialog.
-fn report_failed_start(error: &str, log: Option<&Path>) {
-    tracing::error!("Pica could not start: {error}");
+fn report_failure(error: &str, log: Option<&Path>) {
+    tracing::error!("Pica cannot continue: {error}");
     // A scripted run has nobody to dismiss it.
     if std::env::var_os("PICA_SMOKE_MS").is_some() {
         return;
@@ -182,7 +182,7 @@ fn report_failed_start(error: &str, log: Option<&Path>) {
     };
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
-        .set_title("Pica could not start")
+        .set_title("Pica cannot continue")
         .set_description(details)
         .show();
 }

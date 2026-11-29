@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -31,7 +32,7 @@ use crate::exports::Exports;
 use crate::failures::Failures;
 use crate::files;
 use crate::gallery::{Gallery, Request};
-use crate::gpu::{Gpu, ImageRenderer, TextureCache};
+use crate::gpu::{Gpu, ImageRenderer, TextureCache, Trouble};
 use crate::platform;
 use crate::prefetch::{self, CachedCopy};
 use crate::scan::Scan;
@@ -56,6 +57,9 @@ enum Choice {
 /// Slider changes settle for this long before touching the disk.
 const SIDECAR_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_TTL: Duration = Duration::from_secs(6);
+/// Attempts to rebuild lost graphics before giving up.
+const GRAPHICS_ATTEMPTS: u32 = 5;
+const GRAPHICS_RETRY: Duration = Duration::from_secs(1);
 /// Rescan this long after the folder last changed.
 const FOLDER_SETTLE: Duration = Duration::from_millis(400);
 /// Re-plan prefetch this long after the last resize event.
@@ -87,6 +91,10 @@ pub enum UserEvent {
     },
     /// Something changed in the folder of this generation.
     FolderChanged(u64),
+    /// The graphics device of this generation was lost.
+    GraphicsLost(u64),
+    /// A graphics operation failed.
+    GraphicsError(String),
 }
 
 /// The folder being opened or shown.
@@ -179,7 +187,11 @@ pub struct PicaApp {
     retry_render_at: Option<Instant>,
     /// When egui wants to draw again, for tooltips and the like.
     ui_repaint_at: Option<Instant>,
-    /// Why the window never opened.
+    /// Counts graphics devices, so reports about a replaced one are ignored.
+    graphics_generation: u64,
+    /// When to try rebuilding graphics again, and how often it has failed.
+    graphics_retry: Option<(Instant, u32)>,
+    /// Why the window never opened, or could not be kept.
     start_failure: Option<anyhow::Error>,
     resize_settle_at: Option<Instant>,
     /// The current image's fit specification as of the last prefetch plan, so an
@@ -272,6 +284,8 @@ impl PicaApp {
             frames_rendered: 0,
             retry_render_at: None,
             ui_repaint_at: None,
+            graphics_generation: 0,
+            graphics_retry: None,
             start_failure: None,
             resize_settle_at: None,
             planned_fit: None,
@@ -299,7 +313,7 @@ impl PicaApp {
         app
     }
 
-    /// Why the window never opened, if it did not.
+    /// Why Pica could not open its window, or keep drawing in it.
     pub fn take_start_failure(&mut self) -> Option<anyhow::Error> {
         self.start_failure.take()
     }
@@ -325,7 +339,22 @@ impl PicaApp {
             std::env::var_os("PICA_SMOKE_FAIL_START").is_none(),
             "failure requested by PICA_SMOKE_FAIL_START"
         );
-        let gpu = Gpu::new(window.clone())?;
+        self.graphics_generation += 1;
+        let generation = self.graphics_generation;
+        let proxy = self.proxy.clone();
+        let gpu = Gpu::new(window.clone(), move |trouble| {
+            let event = match trouble {
+                Trouble::Lost(message) => {
+                    tracing::warn!(message, "graphics device lost");
+                    UserEvent::GraphicsLost(generation)
+                }
+                Trouble::Error(message) => {
+                    tracing::error!(message, "graphics error");
+                    UserEvent::GraphicsError(message)
+                }
+            };
+            let _ = proxy.send_event(event);
+        })?;
         let renderer = ImageRenderer::new(&gpu.device, gpu.format);
         let egui_renderer = EguiRenderer::new(&gpu.device, gpu.format, RendererOptions::default());
         let egui_state = egui_winit::State::new(
@@ -359,6 +388,42 @@ impl PicaApp {
         }
         window.request_redraw();
         Ok(())
+    }
+
+    /// Discards everything made from the lost device and makes it again from
+    /// what is held in memory (ADR-0024). `failures` counts attempts so far.
+    fn rebuild_graphics(&mut self, event_loop: &ActiveEventLoop, failures: u32) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        self.textures.clear();
+        self.display = None;
+        // The surface goes first: a window can have only one.
+        self.gpu = None;
+        self.renderer = None;
+        self.egui_renderer = None;
+        self.egui_state = None;
+        // A new context sends its fonts to the new renderer.
+        self.egui_ctx = egui::Context::default();
+        configure_egui(&self.egui_ctx);
+        self.frames_rendered = 0;
+
+        match self.init_gpu(window) {
+            Ok(()) => {
+                tracing::info!("graphics rebuilt");
+                self.graphics_retry = None;
+                self.set_status("The graphics system restarted.");
+            }
+            Err(error) if failures + 1 < GRAPHICS_ATTEMPTS => {
+                tracing::warn!(%error, "could not rebuild graphics yet");
+                self.graphics_retry = Some((Instant::now() + GRAPHICS_RETRY, failures + 1));
+            }
+            Err(error) => {
+                self.start_failure = Some(error.context("graphics were lost for good"));
+                self.persist_edits_now();
+                event_loop.exit();
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -671,7 +736,7 @@ impl PicaApp {
         });
         let best = self.best_cached(file_id);
 
-        if let Some((level, frame)) = best {
+        if let Some((level, frame)) = best.filter(|_| self.renderer.is_some()) {
             let existing_copy = existing.map(|display| display.cached_copy());
             if prefetch::is_better(existing_copy, copy_of(level, &frame)) {
                 let display = self.upload_texture_for(file_id, level, &frame);
@@ -801,7 +866,7 @@ impl PicaApp {
     }
 
     fn drain_decode_results(&mut self) {
-        // Results that arrive before the renderer exists stay queued.
+        // Results that arrive while there is no renderer stay queued.
         if self.renderer.is_none() {
             return;
         }
@@ -1098,12 +1163,30 @@ impl PicaApp {
         }
     }
 
+    /// Draws a frame unless the graphics device has gone. A loss can strike
+    /// part way through a frame, where the interface renderer panics; that
+    /// panic is dropped, because everything it touched is about to be rebuilt.
+    fn draw(&mut self) {
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.is_lost(false)) {
+            return;
+        }
+        if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| self.render())) {
+            if !self.gpu.as_ref().is_some_and(|gpu| gpu.is_lost(true)) {
+                panic::resume_unwind(panic);
+            }
+        }
+    }
+
     fn render(&mut self) {
         self.frames_rendered = self.frames_rendered.saturating_add(1);
         tracing::trace!(frame = self.frames_rendered, "render");
         let Some(window) = self.window.clone() else {
             return;
         };
+        // Graphics may be waiting to be rebuilt.
+        if self.egui_state.is_none() {
+            return;
+        }
 
         // Acquire first: an occluded window still builds a UI frame so that
         // egui's sizing pass completes and the next visible frame is correct.
@@ -1141,6 +1224,10 @@ impl PicaApp {
                 egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
             }
         }
+        // egui insists the changes are cleared before they are dropped, which
+        // a panic further down would do.
+        let finished_textures = std::mem::take(&mut full_output.textures_delta.free);
+        full_output.textures_delta.clear();
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1282,10 +1369,9 @@ impl PicaApp {
             }
         }
 
-        for id in &full_output.textures_delta.free {
+        for id in &finished_textures {
             egui_renderer.free_texture(id);
         }
-        full_output.textures_delta.clear();
 
         self.egui_state
             .as_mut()
@@ -1729,6 +1815,12 @@ impl PicaApp {
             }
             Command::Escape if self.fullscreen => self.set_fullscreen(false),
             Command::Escape | Command::Quit => self.quit = true,
+            Command::LoseGraphics => {
+                if let Some(gpu) = &self.gpu {
+                    gpu.device.destroy();
+                }
+                self.request_redraw();
+            }
         }
     }
 
@@ -1857,8 +1949,16 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::GraphicsLost(generation) => {
+                if generation == self.graphics_generation && !self.quit {
+                    self.rebuild_graphics(event_loop, 0);
+                }
+            }
+            UserEvent::GraphicsError(message) => {
+                self.show_error(format!("Graphics problem: {message}"));
+            }
             UserEvent::Chosen(path) => {
                 self.dialog_open = false;
                 if let Some(path) = path {
@@ -1923,7 +2023,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                self.render();
+                self.draw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(Pos2::new(position.x as f32, position.y as f32));
@@ -2097,6 +2197,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         if let Some(deadline) = self.edit_session.deadline() {
             if now >= deadline {
                 self.edit_session.flush_due(now, false);
+            } else {
+                wake_at(deadline);
+            }
+        }
+
+        if let Some((deadline, failures)) = self.graphics_retry {
+            if now >= deadline {
+                self.graphics_retry = None;
+                self.rebuild_graphics(event_loop, failures);
             } else {
                 wake_at(deadline);
             }

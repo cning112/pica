@@ -80,7 +80,7 @@ Useful development hooks:
 | Env var | Effect |
 |---|---|
 | `PICA_SMOKE_MS=2500` | exit the real window after N ms (CI/agent smoke test) |
-| `PICA_SMOKE_COMMANDS=next,export` | run commands in the window before the screenshot (names from `commands.rs`) |
+| `PICA_SMOKE_COMMANDS=next,export` | run commands in the window before the screenshot (names from `commands.rs`; `lose-graphics` destroys the GPU device) |
 | `PICA_SCREENSHOT=/tmp/ui.png` | after ~400 ms, save the composed frame; renders offscreen when the window is occluded |
 | `RUST_LOG` | `tracing` filter |
 | `PICA_LOG_DIR` | write the log file here instead of the platform's log folder |
@@ -146,7 +146,8 @@ journey it describes. Notes for what is left:
   still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
   records the trade-off).
 * **Crop handles.** Data model, shader, sizing and export already support crop.
-* **GPU robustness.** Device loss and out-of-memory are not handled.
+* **GPU out of memory** is reported but not recovered from: the photo stays blank until
+  another is shown. (Device loss is handled, ADR-0024.)
 * **Library** (Phase 3a, below).
 * **Memory.** Several very large non-JPEG files decode at full size concurrently, so
   peak memory can reach gigabytes.
