@@ -8,6 +8,7 @@
 //!   pica --selftest <image> --out <file.png>
 
 mod app;
+mod chrome;
 mod commands;
 mod exports;
 mod failures;
@@ -96,20 +97,19 @@ fn print_help() {
          pica [PATH]\n  \
          pica --selftest <IMAGE> [--out <PNG>]\n\n\
          KEYBOARD:\n  \
-         ←/→ or Space/Backspace  previous / next image\n  \
-         Home/End                first / last image\n  \
-         F                       fit to window\n  \
-         1                       actual pixels (1:1)\n  \
-         scroll / pinch          zoom at pointer\n  \
-         + / -                   zoom in / out\n  \
-         drag                     pan\n  \
+         ←/→ or Backspace/Space  previous / next photo\n  \
+         Home/End                first / last photo\n  \
+         scroll / pinch, + / -   zoom\n  \
+         drag                    pan\n  \
+         F / 1                   fit to window / actual pixels\n  \
          R / Shift+R             rotate right / left\n  \
-         [ ]                     exposure −/+\n  \
-         , .                     contrast −/+\n  \
+         [ ] and , .             exposure and contrast\n  \
          0                       reset adjustments\n  \
+         Cmd/Ctrl+O              open a folder (add Shift: a photo)\n  \
          Cmd/Ctrl+E              export an edited copy\n  \
-         F11                     fullscreen\n  \
-         Esc / Cmd+Q             quit\n\n\
+         Ctrl+Cmd+F or F11       full screen\n  \
+         ?                       show shortcuts\n  \
+         Esc                     close shortcuts, leave full screen, quit\n\n\
          Drop a folder or an image anywhere on the window to open it.\n"
     );
 }

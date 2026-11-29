@@ -23,6 +23,7 @@ pub enum Command {
     OpenFolder,
     OpenPhoto,
     ToggleFullscreen,
+    ToggleHelp,
     Escape,
     Minimize,
     Quit,
@@ -53,6 +54,7 @@ impl Command {
             OpenFolder,
             OpenPhoto,
             ToggleFullscreen,
+            ToggleHelp,
             Escape,
             Minimize,
             Quit,
@@ -71,6 +73,7 @@ impl Command {
                 | Self::OpenFolder
                 | Self::OpenPhoto
                 | Self::ToggleFullscreen
+                | Self::ToggleHelp
                 | Self::Escape
                 | Self::Quit
         )
@@ -92,6 +95,9 @@ pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
         },
         Key::Character(text) => {
             let text = text.to_lowercase();
+            if modifiers.super_key() && modifiers.control_key() && text == "f" {
+                return Some(Command::ToggleFullscreen);
+            }
             if chord {
                 return match text.as_str() {
                     "q" | "w" => Some(Command::Quit),
@@ -114,6 +120,7 @@ pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
                 "." => Some(Command::ContrastUp),
                 "," => Some(Command::ContrastDown),
                 "0" => Some(Command::ResetEdits),
+                "?" => Some(Command::ToggleHelp),
                 _ => None,
             }
         }
@@ -156,6 +163,18 @@ mod tests {
         assert_eq!(Command::named("next"), Some(Command::Next));
         assert_eq!(Command::named(" open-folder "), Some(Command::OpenFolder));
         assert_eq!(Command::named("fly"), None);
+    }
+
+    #[test]
+    fn the_mac_fullscreen_chord_and_help_key_work() {
+        assert_eq!(
+            character("f", ModifiersState::SUPER | ModifiersState::CONTROL),
+            Some(Command::ToggleFullscreen)
+        );
+        assert_eq!(
+            character("?", ModifiersState::SHIFT),
+            Some(Command::ToggleHelp)
+        );
     }
 
     #[test]

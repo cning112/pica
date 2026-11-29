@@ -23,6 +23,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::chrome::Chrome;
 use crate::commands::{command_for, Command};
 use crate::exports::Exports;
 use crate::failures::Failures;
@@ -143,6 +144,11 @@ pub struct PicaApp {
     /// Commands still to run in a smoke test, and when the next is due.
     script: VecDeque<Command>,
     script_due: Instant,
+    chrome: Chrome,
+    /// Whether the last frame drew the controls.
+    chrome_drawn: bool,
+    /// Show decode time and cache figures.
+    debug: bool,
 }
 
 impl PicaApp {
@@ -217,6 +223,9 @@ impl PicaApp {
             dialog_open: false,
             script: smoke_script(),
             script_due: Instant::now() + SMOKE_STEP,
+            chrome: Chrome::new(Instant::now()),
+            chrome_drawn: false,
+            debug: std::env::var_os("PICA_DEBUG").is_some(),
         }
     }
 
@@ -920,75 +929,64 @@ impl PicaApp {
         let mut rotated = 0;
         let mut export = false;
         let mut open = None;
+        let mut help = false;
+        let empty = self.gallery.is_empty();
+        let held = empty || ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer();
+        let show_chrome = self.chrome.visible(Instant::now(), held);
+        self.chrome_drawn = show_chrome;
+        let failed = self
+            .gallery
+            .current_id()
+            .is_some_and(|id| self.failures.reason(id).is_some());
 
         let title = self
             .gallery
             .current_name()
             .unwrap_or_else(|| "No photo".to_string());
 
-        egui::Area::new(area_id("pica-titlebar")).fade_in(false)
-            .fixed_pos(Pos2::ZERO)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(PANEL_BG)
-                    .inner_margin(Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.set_min_width((screen.width() - 30.0).max(200.0));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("PICA").strong().size(15.0).color(ACCENT));
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(&title).size(13.0));
-                            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(egui::Button::new(RichText::new("Close").size(12.0)).frame(false))
-                                    .clicked()
-                                {
-                                    self.quit = true;
-                                }
-                                ui.separator();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}/{}",
-                                        if self.gallery.is_empty() { 0 } else { self.gallery.index() + 1 },
-                                        self.gallery.len()
-                                    ))
-                                    .size(11.0)
-                                    .color(MUTED),
-                                );
-                                ui.separator();
-                                let level = self.level_label();
-                                let color = if level == "PREVIEW" { MUTED } else { ACCENT };
-                                ui.label(RichText::new(level).size(11.0).color(color))
-                                    .on_hover_text(format!(
-                                        "CPU cache: {:.0} MB / {:.0} MB\nGPU cache: {} textures, {:.0} MB\nFrame: {}×{}",
-                                        self.frames.total_bytes() as f64 / (1024.0 * 1024.0),
-                                        self.frames.max_bytes() as f64 / (1024.0 * 1024.0),
-                                        self.textures.len(),
-                                        self.textures.bytes() as f64 / (1024.0 * 1024.0),
-                                        self.display.map(|d| d.width).unwrap_or(0),
-                                        self.display.map(|d| d.height).unwrap_or(0),
-                                    ));
-                                if let Some(zoom) = self.zoom_percent() {
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new(format!("{zoom:.0}%"))
-                                            .size(11.0)
-                                            .color(MUTED),
-                                    );
-                                }
-                                if let Some(ms) = self.last_decode_ms {
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new(format!("{ms:.0} ms"))
-                                            .size(11.0)
-                                            .color(MUTED),
-                                    );
-                                }
+        if show_chrome {
+            egui::Area::new(area_id("pica-titlebar"))
+                .fade_in(false)
+                .fixed_pos(Pos2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .inner_margin(Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width((screen.width() - 30.0).max(200.0));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("PICA").strong().size(15.0).color(ACCENT));
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(&title).size(13.0));
+                                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(bar_button("Close")).clicked() {
+                                        self.quit = true;
+                                    }
+                                    help = ui
+                                        .add(bar_button("?"))
+                                        .on_hover_text("Keyboard shortcuts")
+                                        .clicked();
+                                    if !empty {
+                                        ui.separator();
+                                        ui.label(bar_text(format!(
+                                            "{}/{}",
+                                            self.gallery.index() + 1,
+                                            self.gallery.len()
+                                        )));
+                                    }
+                                    if let Some(zoom) = self.zoom_percent() {
+                                        ui.separator();
+                                        ui.label(bar_text(format!("{zoom:.0}%")));
+                                    }
+                                    if self.debug {
+                                        self.debug_readout(ui);
+                                    }
+                                });
                             });
                         });
-                    });
-            });
+                });
+        }
 
         if self.gallery.is_empty() {
             egui::Area::new(area_id("pica-empty"))
@@ -1059,86 +1057,94 @@ impl PicaApp {
         }
 
         // Exposure / contrast / rotation controls.
-        egui::Area::new(area_id("pica-adjust"))
-            .fade_in(false)
-            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(PANEL_BG)
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(250.0);
-                        ui.spacing_mut().slider_width = 130.0;
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Exposure").size(12.0));
-                            edited |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.edit_session.stack_mut().exposure_ev,
-                                        -4.0..=4.0,
+        let show_adjust = show_chrome && !empty && !failed;
+        if show_adjust {
+            egui::Area::new(area_id("pica-adjust"))
+                .fade_in(false)
+                .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(250.0);
+                            ui.spacing_mut().slider_width = 130.0;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Exposure").size(12.0));
+                                edited |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.edit_session.stack_mut().exposure_ev,
+                                            -4.0..=4.0,
+                                        )
+                                        .fixed_decimals(2),
                                     )
-                                    .fixed_decimals(2),
-                                )
-                                .changed();
-                            if ui.small_button("0").on_hover_text("Reset").clicked() {
-                                self.edit_session.stack_mut().exposure_ev = 0.0;
-                                edited = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Contrast").size(12.0));
-                            edited |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.edit_session.stack_mut().contrast,
-                                        0.2..=3.0,
+                                    .changed();
+                                if ui.small_button("0").on_hover_text("Reset").clicked() {
+                                    self.edit_session.stack_mut().exposure_ev = 0.0;
+                                    edited = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Contrast").size(12.0));
+                                edited |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.edit_session.stack_mut().contrast,
+                                            0.2..=3.0,
+                                        )
+                                        .fixed_decimals(2),
                                     )
-                                    .fixed_decimals(2),
-                                )
-                                .changed();
-                            if ui.small_button("0").on_hover_text("Reset").clicked() {
-                                self.edit_session.stack_mut().contrast = 1.0;
-                                edited = true;
-                            }
+                                    .changed();
+                                if ui.small_button("0").on_hover_text("Reset").clicked() {
+                                    self.edit_session.stack_mut().contrast = 1.0;
+                                    edited = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Rot L").on_hover_text("Rotate left").clicked() {
+                                    rotated -= 1;
+                                }
+                                if ui.button("Rot R").on_hover_text("Rotate right").clicked() {
+                                    rotated += 1;
+                                }
+                                if ui.button("Reset all").clicked() {
+                                    *self.edit_session.stack_mut() = EditStack::default();
+                                    edited = true;
+                                }
+                                export = ui
+                                    .button("Export")
+                                    .on_hover_text("Save an edited copy (Cmd/Ctrl+E)")
+                                    .clicked();
+                            });
                         });
-                        ui.horizontal(|ui| {
-                            if ui.button("Rot L").on_hover_text("Rotate left").clicked() {
-                                rotated -= 1;
-                            }
-                            if ui.button("Rot R").on_hover_text("Rotate right").clicked() {
-                                rotated += 1;
-                            }
-                            if ui.button("Reset all").clicked() {
-                                *self.edit_session.stack_mut() = EditStack::default();
-                                edited = true;
-                            }
-                            export = ui
-                                .button("Export")
-                                .on_hover_text("Save an edited copy (Cmd/Ctrl+E)")
-                                .clicked();
-                        });
-                    });
-            });
+                });
+        }
 
-        // Shortcut hint.
-        egui::Area::new(area_id("pica-hint")).fade_in(false)
-            .anchor(Align2::LEFT_BOTTOM, egui::vec2(14.0, -14.0))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(PANEL_BG)
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Left/Right navigate · scroll zoom · drag pan · F fit · 1:1 · R rotate · [ ] exposure · , . contrast · 0 reset · Cmd/Ctrl+E export · Esc quit",
-                            )
-                            .size(11.0)
-                            .color(MUTED),
-                        );
-                    });
-            });
+        if self.chrome.help {
+            egui::Area::new(area_id("pica-help"))
+                .fade_in(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(22, 18))
+                        .show(ui, |ui| {
+                            egui::Grid::new("pica-shortcuts")
+                                .spacing(Vec2::new(24.0, 6.0))
+                                .show(ui, |ui| {
+                                    for (keys, action) in shortcuts() {
+                                        ui.label(RichText::new(keys).size(12.0).color(ACCENT));
+                                        ui.label(RichText::new(action).size(12.0));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+        }
 
         if let Some(status) = &self.status {
             let color = if status.error {
@@ -1172,9 +1178,44 @@ impl PicaApp {
         if let Some(command) = open {
             self.run(command);
         }
+        if help {
+            self.run(Command::ToggleHelp);
+        }
+    }
+
+    /// Figures for whoever is working on Pica.
+    fn debug_readout(&self, ui: &mut egui::Ui) {
+        if let Some(ms) = self.last_decode_ms {
+            ui.separator();
+            ui.label(bar_text(format!("{ms:.0} ms")));
+        }
+        ui.separator();
+        ui.label(bar_text(self.level_label()))
+            .on_hover_text(format!(
+                "CPU cache: {:.0} MB / {:.0} MB\nGPU cache: {} textures, {:.0} MB\nImage: {}×{}",
+                self.frames.total_bytes() as f64 / (1024.0 * 1024.0),
+                self.frames.max_bytes() as f64 / (1024.0 * 1024.0),
+                self.textures.len(),
+                self.textures.bytes() as f64 / (1024.0 * 1024.0),
+                self.display.map(|d| d.width).unwrap_or(0),
+                self.display.map(|d| d.height).unwrap_or(0),
+            ));
     }
 
     fn run(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::RotateRight
+                | Command::RotateLeft
+                | Command::ExposureUp
+                | Command::ExposureDown
+                | Command::ContrastUp
+                | Command::ContrastDown
+                | Command::ResetEdits
+        ) {
+            // Show the values being changed.
+            self.chrome.poke(Instant::now());
+        }
         match command {
             Command::Previous => self.go_relative(-1),
             Command::Next => self.go_relative(1),
@@ -1236,6 +1277,16 @@ impl PicaApp {
                     window.set_minimized(true);
                 }
             }
+            Command::ToggleHelp => {
+                self.chrome.help = !self.chrome.help;
+                self.request_redraw();
+            }
+            // One step back at a time.
+            Command::Escape if self.chrome.help => {
+                self.chrome.help = false;
+                self.request_redraw();
+            }
+            Command::Escape if self.fullscreen => self.set_fullscreen(false),
             Command::Escape | Command::Quit => self.quit = true,
         }
     }
@@ -1410,6 +1461,10 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(Pos2::new(position.x as f32, position.y as f32));
+                self.chrome.poke(Instant::now());
+                if !self.chrome_drawn {
+                    window.request_redraw();
+                }
                 if self.view.is_dragging() {
                     let position = Pos2::new(position.x as f32, position.y as f32);
                     let delta = self.view.drag_to(position);
@@ -1431,8 +1486,9 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                         let scale = window.scale_factor() as f32;
                         let top_bar = 46.0 * scale;
                         let width = window.inner_size().width as f32;
-                        let over_close_button =
-                            position.x > width - 110.0 * scale && position.y < top_bar;
+                        let over_close_button = self.chrome_drawn
+                            && position.x > width - 150.0 * scale
+                            && position.y < top_bar;
 
                         if position.y < top_bar && !over_close_button {
                             let _ = window.drag_window();
@@ -1561,49 +1617,73 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             return;
         }
 
+        let now = Instant::now();
+        // The earliest moment anything below needs attention again.
+        let mut wake: Option<Instant> = None;
+        let mut wake_at = |at: Instant| wake = Some(wake.map_or(at, |wake| wake.min(at)));
+
         if let Some(deadline) = self.edit_session.deadline() {
-            let now = Instant::now();
             if now >= deadline {
                 self.edit_session.flush_due(now, false);
             } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                return;
+                wake_at(deadline);
             }
         }
 
         if let Some(deadline) = self.resize_settle_at {
-            let now = Instant::now();
-            if now < deadline {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                return;
+            if now >= deadline {
+                self.resize_settle_at = None;
+                self.ensure_display();
+                self.request_prefetch();
+                self.request_redraw();
+            } else {
+                wake_at(deadline);
             }
-            self.resize_settle_at = None;
-            self.ensure_display();
-            self.request_prefetch();
-            self.request_redraw();
+        }
+
+        if let Some(deadline) = self.retry_render_at {
+            if now >= deadline {
+                self.retry_render_at = None;
+                self.request_redraw();
+            } else {
+                wake_at(deadline);
+            }
         }
 
         if let Some(status) = &self.status {
-            if status.created.elapsed() > STATUS_TTL {
+            let expires = status.created + STATUS_TTL;
+            if now >= expires {
                 self.status = None;
                 self.request_redraw();
+            } else {
+                wake_at(expires);
             }
+        }
+
+        if let Some(hide) = self.chrome.hides_at(now) {
+            wake_at(hide);
+        } else if self.chrome_drawn && !self.chrome.visible(now, self.gallery.is_empty()) {
+            // Controls held by the pointer stay; `draw_ui` decides.
+            if !self.egui_ctx.is_pointer_over_egui() && !self.egui_ctx.egui_is_using_pointer() {
+                self.request_redraw();
+            }
+        }
+
+        if self.screenshot_path.is_some() && !self.screenshot_taken {
+            // Nothing else may ask for the frame that gets captured.
+            self.request_redraw();
+            wake_at(now + Duration::from_millis(100));
+        }
+
+        if let Some(deadline) = self.smoke_deadline {
+            wake_at(deadline);
         }
 
         if self.egui_ctx.has_requested_repaint() {
             self.request_redraw();
         }
 
-        if self.screenshot_path.is_some() && !self.screenshot_taken {
-            // Nothing else may ask for the frame that gets captured.
-            self.request_redraw();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(100),
-            ));
-            return;
-        }
-
-        event_loop.set_control_flow(ControlFlow::Wait);
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -1614,6 +1694,46 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             decode.shutdown();
         }
     }
+}
+
+fn bar_text(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(11.0).color(MUTED)
+}
+
+fn bar_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).size(12.0)).frame(false)
+}
+
+/// The shortcut sheet, in the words of this platform.
+fn shortcuts() -> [(String, &'static str); 13] {
+    let command = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
+    let fullscreen = if cfg!(target_os = "macos") {
+        "Ctrl+Cmd+F"
+    } else {
+        "F11"
+    };
+    [
+        ("Left Right".to_string(), "previous, next photo"),
+        ("Home End".to_string(), "first, last photo"),
+        ("scroll, pinch, + −".to_string(), "zoom"),
+        ("drag".to_string(), "pan"),
+        ("F  1".to_string(), "fit to window, actual pixels"),
+        ("R  Shift+R".to_string(), "rotate right, left"),
+        ("[ ]  , .".to_string(), "exposure, contrast"),
+        ("0".to_string(), "reset adjustments"),
+        (
+            format!("{command}+O"),
+            "open a folder (with Shift: a photo)",
+        ),
+        (format!("{command}+E"), "export an edited copy"),
+        (fullscreen.to_string(), "full screen"),
+        ("?".to_string(), "show or hide this list"),
+        ("Esc".to_string(), "close, leave full screen, quit"),
+    ]
 }
 
 /// Commands listed in `PICA_SMOKE_COMMANDS`, separated by commas.
