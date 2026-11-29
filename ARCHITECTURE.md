@@ -1,8 +1,9 @@
 # Pica Architecture
 
-**Status:** Phase 1 (standalone viewer) complete. Phase 2 (non-destructive editing) is
-mostly complete: GPU adjustments, rotation and atomic sidecars are implemented; crop
-handles and the export baker are still open. Phases 3a/3b are designed but not yet built.
+**Status:** the viewer (Phase 1) and non-destructive editing with export (Phase 2) are
+implemented, except crop handles. The library phases (3a/3b) are designed but not built,
+apart from the additional raster formats. Decisions are recorded in
+[`docs/adr/`](docs/adr).
 
 Pica is a clean-room desktop photo manager inspired by the workflow of Google Picasa.
 It contains no code or assets from proprietary binaries; all behaviour is implemented
@@ -282,6 +283,7 @@ Borderless (`decorations: false`) dark window with an in-app title bar. Drag the
 | winit/main | input, egui, GPU submit/present, cache bookkeeping |
 | `pica-decode-N` (2–6) | header parse, decode, orientation, ICC, result send |
 | `pica-sidecar-writer` | atomic JSON writes and fsync |
+| `pica-export` (per export) | full decode, bake, encode, write |
 | Phase 3 indexer/watcher | SQLite writer, filesystem sweep |
 
 No shared mutable pixel buffers cross threads; decoded frames are moved by value and then
@@ -291,7 +293,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 100 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace` — 131 tests: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
   view maths, egui sizing behaviour, gallery sorting, bare-filename resolution,
@@ -308,13 +310,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   smoke test; captures the composed frame (offscreen if the window is occluded).
 * Measured on an M2 Max in a debug build: 2400×1600 JPEG preview ≈ 9 ms, full-res ≈ 31 ms.
   Release builds are faster.
-* Scheduling replay (24 MP JPEG set, 30 Hz key-repeat, release, decode only — no GPU
-  upload): with the old policy the final image sharpened in ~115 ms; with ±2 screen-fit
-  prefetch, no per-step full-res and request coalescing it is ~35 ms, and 10/23 steps
-  landed on an already-sharp image before the next 33 ms key. The remaining 30 fps gap
-  needs the codec/colour/orientation work below.
-* Large window: at 3800×2400 physical, a 6000 px source now decodes a 3000 px screen-fit
-  (0.8× fit, quantized to 1/2) instead of the full 6000 px image.
+* Measured launch and held-key numbers are in [`HANDOFF.md`](HANDOFF.md).
 
 ---
 
@@ -335,10 +331,8 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 * **No HEIC, AVIF or RAW.** The `FormatDecoder` registry is where they would be added.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
-* **Remaining perf work:** libjpeg-turbo (or `jpeg-decoder`'s NEON feature), parallel ICC
-  conversion, shader-side rotation, background folder scanning, startup decode overlap,
-  and a thumbnail cache. The scheduling replay still misses the 30 fps sharp target for
-  24 MP files.
+* **Remaining perf work:** Display P3 photos still miss the sharp target when an arrow
+  key is held; background folder scanning; a thumbnail cache.
 
 ---
 
