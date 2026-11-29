@@ -1180,7 +1180,8 @@ impl PicaApp {
             } else {
                 Color32::from_rgb(210, 210, 220)
             };
-            egui::Area::new(area_id("pica-status"))
+            // An area keeps its last width, so each message gets its own.
+            egui::Area::new(area_id("pica-status").with(&status.text))
                 .fade_in(false)
                 .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 52.0))
                 .show(ctx, |ui| {
