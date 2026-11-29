@@ -141,7 +141,6 @@ journey it describes. Notes for what is left:
 * **Real windows on Windows and Linux.** CI runs the tests there but has never shown a
   window on either. Their borderless windows probably cannot be resized by the edges.
 * **Signing and notarisation** need an Apple developer certificate.
-* **"Open With" from Finder** needs an open-file event, which `winit` 0.30 does not provide.
 * **Held-key speed for Display P3 photos** (typical of iPhones): a screen-size decode
   still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
   records the trade-off).

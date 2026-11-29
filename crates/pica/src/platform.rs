@@ -8,6 +8,22 @@ use pica_core::DecoderRegistry;
 
 use crate::folder_library::FolderLibrary;
 
+/// Calls `open` with what the system asks Pica to open, for as long as the
+/// returned value is kept. Call before the event loop runs.
+#[cfg(target_os = "macos")]
+pub fn listen_for_opens(open: impl Fn(PathBuf) + 'static) -> impl Sized {
+    pica_apple::on_open_documents(move |paths| {
+        // Of a selection, the first is shown in its folder (ADR-0025).
+        if let Some(first) = paths.into_iter().next() {
+            open(first);
+        }
+    })
+}
+
+/// Elsewhere a file to open arrives as an argument.
+#[cfg(not(target_os = "macos"))]
+pub fn listen_for_opens(_open: impl Fn(PathBuf) + 'static) {}
+
 /// Everything Pica can show here: its formats and the system photo library.
 pub fn sources() -> DecoderRegistry {
     let mut registry = decoders();

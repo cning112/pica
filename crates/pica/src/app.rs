@@ -82,6 +82,8 @@ pub enum UserEvent {
     ExportFinished,
     /// The open dialog closed, with a choice unless it was cancelled.
     Chosen(Option<PathBuf>),
+    /// The system asks Pica to show this.
+    Open(PathBuf),
     /// The photo library's pictures arrived, or why they could not.
     LibraryListed(Result<Vec<LibraryItem>, String>),
     /// A folder scan finished; `generation` says which folder it was for.
@@ -1964,6 +1966,10 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                 if let Some(path) = path {
                     self.set_gallery(&path);
                 }
+            }
+            UserEvent::Open(path) => {
+                tracing::info!("asked to open a file");
+                self.set_gallery(&path);
             }
             UserEvent::DecodeReady => self.drain_decode_results(),
             UserEvent::LibraryListed(items) => self.show_library(items),

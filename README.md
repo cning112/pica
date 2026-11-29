@@ -54,6 +54,9 @@ cd pica
 ./scripts/bundle-macos.sh      # target/Pica.app
 ```
 
+Move `Pica.app` to Applications and Finder offers it under **Open With** for pictures and
+folders.
+
 CI attaches the same bundle to each of its runs. It is not signed with a Developer ID, so
 macOS blocks a downloaded copy until you allow it in System Settings → Privacy & Security.
 

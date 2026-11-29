@@ -7,7 +7,9 @@
 
 mod bitmap;
 pub mod imageio;
+mod open_events;
 mod photos;
 
 pub use imageio::ImageIoFormat;
+pub use open_events::{on_open_documents, OpenDocuments};
 pub use photos::PhotoKitLibrary;

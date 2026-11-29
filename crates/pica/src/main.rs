@@ -55,6 +55,8 @@ impl Args {
                     println!("pica {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
+                // Old Finders pass a process serial number.
+                other if other.starts_with("-psn_") => {}
                 "--selftest" => {
                     let Some(value) = args.next() else {
                         bail!("--selftest needs an image path");
@@ -161,6 +163,10 @@ fn view(initial: Initial) -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    let opens = proxy.clone();
+    let _listening = platform::listen_for_opens(move |path| {
+        let _ = opens.send_event(UserEvent::Open(path));
+    });
     let mut app = PicaApp::new(proxy, initial);
     event_loop.run_app(&mut app)?;
     match app.take_start_failure() {

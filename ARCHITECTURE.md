@@ -71,6 +71,7 @@ crates/
     src/imageio.rs           HEIC through ImageIO
     src/bitmap.rs            CGImage → sRGB RGBA8
     src/photos.rs            the system photo library through PhotoKit
+    src/open_events.rs       files opened from Finder
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
