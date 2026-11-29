@@ -16,6 +16,7 @@ mod exports;
 mod failures;
 mod files;
 mod folder_library;
+mod folders;
 mod gallery;
 mod gpu;
 mod platform;

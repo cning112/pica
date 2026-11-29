@@ -32,6 +32,7 @@ use crate::edges;
 use crate::exports::Exports;
 use crate::failures::Failures;
 use crate::files;
+use crate::folders::{Answer, Folders, ScanJob};
 use crate::gallery::{Gallery, Request};
 use crate::gpu::{Gpu, ImageRenderer, TextureCache, Trouble};
 use crate::platform;
@@ -92,12 +93,12 @@ pub enum UserEvent {
     Open(PathBuf),
     /// The photo library's pictures arrived, or why they could not.
     LibraryListed(Result<Vec<LibraryItem>, String>),
-    /// A folder scan finished; `generation` says which folder it was for.
+    /// A folder scan finished; `id` says which folder it was for.
     Scanned {
-        generation: u64,
+        id: u64,
         result: Result<Scan, String>,
     },
-    /// Something changed in the folder of this generation.
+    /// Something changed in the folder with this identifier.
     FolderChanged(u64),
     /// The graphics device of this generation was lost.
     GraphicsLost(u64),
@@ -105,23 +106,6 @@ pub enum UserEvent {
     GraphicsError(String),
     /// The graphics device of this generation ran out of memory.
     GraphicsFull(u64),
-}
-
-/// The folder being opened or shown.
-struct Folder {
-    request: Request,
-    /// Whether its first scan has yet to be shown.
-    state: FolderState,
-    _watch: Option<FolderWatch>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FolderState {
-    /// Nothing from it is on screen yet.
-    Opening,
-    /// The file asked for is on screen; the rest is being read.
-    Listing,
-    Open,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,14 +202,8 @@ pub struct PicaApp {
     expected_viewport: (u32, u32),
     exports: Exports,
     failures: Failures,
-    /// The folder on screen or on its way; `None` for a photo library.
-    folder: Option<Folder>,
-    /// Counts folders and libraries opened, so late answers can be ignored.
-    generation: u64,
-    /// A scan of the current folder is running.
-    scanning: bool,
-    /// The folder changed while it was being scanned.
-    rescan_wanted: bool,
+    /// The folder on screen and any on its way.
+    folders: Folders<Option<FolderWatch>>,
     /// When the folder will have settled enough to scan again.
     rescan_at: Option<Instant>,
     /// Why nothing is open, shown until something is.
@@ -235,6 +213,10 @@ pub struct PicaApp {
     dropped: Option<Instant>,
     /// A thread is listing the photo library.
     listing_library: bool,
+    /// The library is still what was last asked for.
+    library_wanted: bool,
+    /// The stack as it was when a slider drag began, until the drag changes it.
+    drag_from: Option<EditStack>,
     /// Open the library as soon as there is a window.
     open_library_at_start: bool,
     /// Commands still to run in a smoke test, and when the next is due.
@@ -314,15 +296,14 @@ impl PicaApp {
             expected_viewport: (1, 1),
             exports: Exports::default(),
             failures: Failures::default(),
-            folder: None,
-            generation: 0,
-            scanning: false,
-            rescan_wanted: false,
+            folders: Folders::default(),
             rescan_at: None,
             empty_notice: None,
             dialog_open: false,
             dropped: None,
             listing_library: false,
+            library_wanted: false,
+            drag_from: None,
             open_library_at_start,
             script: smoke_script(),
             script_due: Instant::now() + SMOKE_STEP,
@@ -514,38 +495,32 @@ impl PicaApp {
                 return;
             }
         };
-        self.generation += 1;
-        self.rescan_at = None;
-        let watch = self.watch(&request);
+        self.library_wanted = false;
+        let watch = self.watch(&request, self.folders.next_id());
         // A file asked for by name is shown before its folder has been read.
         let file = request
             .selected
             .clone()
             .filter(|file| self.registry.supports(file));
-        let state = match &file {
-            Some(_) => FolderState::Listing,
-            None => FolderState::Opening,
+        let job = match file {
+            Some(file) => {
+                self.persist_edits_now();
+                self.rescan_at = None;
+                self.gallery.open_file(&request.root, file);
+                self.show_new_photos(None);
+                self.status = None;
+                self.folders.show(request, watch)
+            }
+            None => self.folders.open(request, watch),
         };
-        if let Some(file) = file {
-            self.persist_edits_now();
-            self.gallery.open_file(&request.root, file);
-            self.show_new_photos(None);
-            self.status = None;
-        }
-        self.folder = Some(Folder {
-            request,
-            state,
-            _watch: watch,
-        });
-        self.scan_folder();
+        self.scan(job);
         self.request_redraw();
     }
 
-    fn watch(&self, request: &Request) -> Option<FolderWatch> {
+    fn watch(&self, request: &Request, id: u64) -> Option<FolderWatch> {
         let proxy = self.proxy.clone();
-        let generation = self.generation;
         let changed = move || {
-            let _ = proxy.send_event(UserEvent::FolderChanged(generation));
+            let _ = proxy.send_event(UserEvent::FolderChanged(id));
         };
         let recursive = request.limits.depth > 0;
         match FolderWatch::start(&request.root, recursive, self.registry.clone(), changed) {
@@ -558,85 +533,89 @@ impl PicaApp {
         }
     }
 
-    /// Reads the current folder on another thread.
-    fn scan_folder(&mut self) {
-        let Some(folder) = &self.folder else {
-            return;
-        };
-        let request = folder.request.clone();
+    /// Reads a folder on another thread.
+    fn scan(&mut self, job: ScanJob) {
         let registry = self.registry.clone();
         let proxy = self.proxy.clone();
-        let generation = self.generation;
+        let id = job.id;
         let scan = thread::Builder::new()
             .name("pica-scan".into())
             .spawn(move || {
-                let result = request
+                let result = job
+                    .request
                     .scan(&registry)
                     .map_err(|error| format!("{error:#}"));
-                let _ = proxy.send_event(UserEvent::Scanned { generation, result });
+                let _ = proxy.send_event(UserEvent::Scanned { id, result });
             });
-        self.rescan_wanted = false;
-        match scan {
-            Ok(_) => self.scanning = true,
-            Err(error) => self.show_error(format!("Could not read the folder: {error}")),
+        if let Err(error) = scan {
+            self.folders.not_scanning(id);
+            self.show_error(format!("Could not read the folder: {error}"));
         }
     }
 
     /// Rescans the folder on screen, now or when the scan under way finishes.
     fn rescan(&mut self) {
-        if self.scanning {
-            self.rescan_wanted = true;
-        } else {
-            self.scan_folder();
+        if let Some(job) = self.folders.rescan() {
+            self.scan(job);
         }
     }
 
-    fn scanned(&mut self, generation: u64, result: Result<Scan, String>) {
-        if generation != self.generation {
-            return;
+    fn scanned(&mut self, id: u64, result: Result<Scan, String>) {
+        match self.folders.scanned(id) {
+            Answer::Stale => return,
+            Answer::Opening => self.finish_opening(result),
+            Answer::Shown { announce } => match result {
+                Ok(found) => {
+                    let note = found.skipped.summary();
+                    self.refresh_gallery(found);
+                    if announce {
+                        self.announce_opened(note);
+                    }
+                }
+                Err(message) => {
+                    tracing::warn!(message, "rescan failed");
+                    let gone = self
+                        .folders
+                        .shown()
+                        .filter(|request| !request.root.exists())
+                        .map(Request::name);
+                    if let Some(name) = gone {
+                        self.refresh_gallery(Scan::default());
+                        self.empty_notice = Some(format!("{name} is no longer available."));
+                    }
+                }
+            },
         }
-        self.scanning = false;
-        let Some(folder) = self.folder.as_mut() else {
-            return;
-        };
-        let state = std::mem::replace(&mut folder.state, FolderState::Open);
-        let request = folder.request.clone();
-        match (state, result) {
-            (FolderState::Opening, Ok(found)) => {
-                tracing::info!(photos = found.photos.len(), "folder read");
-                self.persist_edits_now();
-                match self.gallery.open(&request, found) {
-                    Ok(skipped) => self.show_new_photos(skipped.summary()),
-                    Err(error) => self.abandon_folder(format!("{error:#}")),
-                }
-            }
-            (FolderState::Opening, Err(message)) => self.abandon_folder(message),
-            (state, Ok(found)) => {
-                let note = found.skipped.summary();
-                self.refresh_gallery(found);
-                if state == FolderState::Listing {
-                    self.announce_opened(note);
-                }
-            }
-            (_, Err(message)) => {
-                tracing::warn!(message, "rescan failed");
-                if !request.root.exists() {
-                    self.refresh_gallery(Scan::default());
-                    self.empty_notice = Some(format!("{} is no longer available.", request.name()));
-                }
-            }
-        }
-        if self.rescan_wanted {
-            self.scan_folder();
+        if let Some(job) = self.folders.owed_scan() {
+            self.scan(job);
         }
         self.request_redraw();
     }
 
-    /// Gives up on a folder that could not be opened; whatever was on screen
-    /// stays, though it is no longer watched.
-    fn abandon_folder(&mut self, message: String) {
-        self.folder = None;
-        self.report_open_failure(message);
+    /// Puts the folder that was on its way on screen. If it cannot be shown,
+    /// what was there stays, and stays watched.
+    fn finish_opening(&mut self, result: Result<Scan, String>) {
+        let Some(request) = self.folders.opening().cloned() else {
+            return;
+        };
+        let opened = result.and_then(|found| {
+            tracing::info!(photos = found.photos.len(), "folder read");
+            self.persist_edits_now();
+            self.gallery
+                .open(&request, found)
+                .map_err(|error| format!("{error:#}"))
+        });
+        match opened {
+            Ok(skipped) => {
+                self.folders.arrived();
+                self.rescan_at = None;
+                self.show_new_photos(skipped.summary());
+            }
+            Err(message) => {
+                self.folders.abandon();
+                self.report_open_failure(message);
+            }
+        }
     }
 
     fn refresh_gallery(&mut self, found: Scan) {
@@ -650,7 +629,7 @@ impl PicaApp {
             "folder changed"
         );
         if self.gallery.is_empty() {
-            let name = self.folder.as_ref().map(|folder| folder.request.name());
+            let name = self.folders.shown().map(Request::name);
             self.empty_notice = name.map(|name| format!("No photos left in {name}."));
         } else {
             self.empty_notice = None;
@@ -708,6 +687,9 @@ impl PicaApp {
             self.report_open_failure("Apple Photos can only be opened on macOS.".to_string());
             return;
         };
+        // The latest request wins over a folder still on its way.
+        self.library_wanted = true;
+        self.folders.abandon();
         if self.listing_library {
             return;
         }
@@ -730,6 +712,10 @@ impl PicaApp {
 
     fn show_library(&mut self, items: Result<Vec<LibraryItem>, String>) {
         self.listing_library = false;
+        if !std::mem::take(&mut self.library_wanted) {
+            // Something else was opened while the library was being listed.
+            return;
+        }
         match items {
             Ok(items) if items.is_empty() => {
                 self.status = None;
@@ -741,9 +727,7 @@ impl PicaApp {
                     tracing::warn!(%error, "no folder for library edits");
                 }
                 self.persist_edits_now();
-                self.generation += 1;
-                self.folder = None;
-                self.scanning = false;
+                self.folders.close();
                 self.rescan_at = None;
                 self.gallery.show_library(items);
                 self.show_new_photos(None);
@@ -1080,7 +1064,7 @@ impl PicaApp {
             Ok(warning) => {
                 self.gallery.remove(id);
                 if self.gallery.is_empty() {
-                    let name = self.folder.as_ref().map(|folder| folder.request.name());
+                    let name = self.folders.shown().map(Request::name);
                     self.empty_notice = name.map(|name| format!("No photos left in {name}."));
                 }
                 self.after_navigation();
@@ -1298,7 +1282,7 @@ impl PicaApp {
         // A script runs first, and its last step gets time to show.
         let script_done = self.script.is_empty()
             && !self.listing_library
-            && !self.scanning
+            && !self.folders.scanning()
             && Instant::now() >= self.script_due;
         let screenshot_ready = script_done
             && (self.display.is_some()
@@ -1456,10 +1440,9 @@ impl PicaApp {
         let empty = self.gallery.is_empty();
         let has_library = self.registry.library().is_some();
         let opening = self
-            .folder
-            .as_ref()
-            .filter(|folder| folder.state == FolderState::Opening)
-            .map(|folder| format!("Opening {}…", folder.request.name()));
+            .folders
+            .opening()
+            .map(|request| format!("Opening {}…", request.name()));
         let held = empty || ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer();
         let show_chrome = self.chrome.visible(Instant::now(), held);
         self.chrome_drawn = show_chrome;
@@ -1596,8 +1579,7 @@ impl PicaApp {
         // Exposure / contrast / rotation controls.
         let show_adjust = show_chrome && !empty && !failed;
         let before = self.edit_session.stack().clone();
-        // Whether this frame's change starts a new undo step.
-        let mut step = false;
+        let (mut drag_began, mut dragging) = (false, false);
         if show_adjust {
             egui::Area::new(area_id("pica-adjust"))
                 .fade_in(false)
@@ -1620,13 +1602,11 @@ impl PicaApp {
                                     .fixed_decimals(2),
                                 );
                                 edited |= slider.changed();
-                                // One step per drag, click or typed value.
-                                step |= slider.drag_started()
-                                    || (slider.changed() && !slider.dragged());
+                                drag_began |= slider.drag_started();
+                                dragging |= slider.dragged();
                                 if ui.small_button("0").on_hover_text("Reset").clicked() {
                                     self.edit_session.stack_mut().exposure_ev = 0.0;
                                     edited = true;
-                                    step = true;
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -1639,13 +1619,11 @@ impl PicaApp {
                                     .fixed_decimals(2),
                                 );
                                 edited |= slider.changed();
-                                // One step per drag, click or typed value.
-                                step |= slider.drag_started()
-                                    || (slider.changed() && !slider.dragged());
+                                drag_began |= slider.drag_started();
+                                dragging |= slider.dragged();
                                 if ui.small_button("0").on_hover_text("Reset").clicked() {
                                     self.edit_session.stack_mut().contrast = 1.0;
                                     edited = true;
-                                    step = true;
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -1658,7 +1636,6 @@ impl PicaApp {
                                 if ui.button("Reset all").clicked() {
                                     *self.edit_session.stack_mut() = EditStack::default();
                                     edited = true;
-                                    step = true;
                                 }
                                 export = ui
                                     .button("Export")
@@ -1688,8 +1665,17 @@ impl PicaApp {
                         });
                 });
         }
-        if step {
-            self.edit_session.remember(before);
+        // One undo step per drag, click or typed value, and none for a drag
+        // that changes nothing.
+        if drag_began {
+            self.drag_from = Some(before.clone());
+        }
+        if edited {
+            if let Some(from) = self.drag_from.take() {
+                self.edit_session.remember(from);
+            } else if !dragging {
+                self.edit_session.remember(before);
+            }
         }
 
         if self.chrome.help {
@@ -2074,9 +2060,9 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             }
             UserEvent::DecodeReady => self.drain_decode_results(),
             UserEvent::LibraryListed(items) => self.show_library(items),
-            UserEvent::Scanned { generation, result } => self.scanned(generation, result),
-            UserEvent::FolderChanged(generation) => {
-                if generation == self.generation {
+            UserEvent::Scanned { id, result } => self.scanned(id, result),
+            UserEvent::FolderChanged(id) => {
+                if self.folders.changed(id) {
                     self.rescan_at = Some(Instant::now() + FOLDER_SETTLE);
                 }
             }
@@ -2309,7 +2295,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         let mut wake_at = |at: Instant| wake = Some(wake.map_or(at, |wake| wake.min(at)));
 
         if !self.script.is_empty() {
-            if self.scanning && self.gallery.is_empty() || self.listing_library {
+            if self.folders.scanning() && self.gallery.is_empty() || self.listing_library {
                 // A script acts on what has finished opening.
                 self.script_due = now + SMOKE_STEP;
             } else if now >= self.script_due {
