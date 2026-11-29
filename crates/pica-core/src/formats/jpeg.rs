@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use jpeg_decoder::{Decoder, PixelFormat};
 
 use super::{check_size, DecodedFrame, FormatDecoder, Probe, MAX_DECODE_PIXELS};
+use crate::budget::PixelBudget;
 use crate::error::{check_cancelled, PicaError, Result};
 use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
@@ -145,7 +146,9 @@ fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result
     }
     check_size(u32::from(out_w), u32::from(out_h), MAX_DECODE_PIXELS)?;
 
-    check_cancelled(cancel)?;
+    // A progressive file needs every stored pixel's coefficients whatever the
+    // output size (ADR-0028).
+    let _room = PixelBudget::shared().reserve(source_width, source_height, cancel)?;
     let raw = decoder.decode().map_err(|e| PicaError::decode(path, e))?;
     check_cancelled(cancel)?;
 

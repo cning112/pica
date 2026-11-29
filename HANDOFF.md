@@ -157,8 +157,6 @@ journey it describes. Notes for what is left:
 * **GPU out of memory** is reported but not recovered from: the photo stays blank until
   another is shown. (Device loss is handled, ADR-0024.)
 * **Library** (Phase 3a, below).
-* **Memory.** Several very large non-JPEG files decode at full size concurrently, so
-  peak memory can reach gigabytes.
 
 ## Library milestone: Phase 3a (index + virtual gallery)
 

@@ -61,6 +61,7 @@ crates/
     src/formats/raster.rs    PNG, GIF, WebP, BMP, TIFF via `image`
     src/photo.rs             a photo: a file or a library item
     src/library.rs           PhotoLibrary trait
+    src/budget.rs            pixels that may be decoding at once
     src/cache.rs             byte-budgeted LRU
     src/decode.rs            priority queue, worker pool, cancellation tokens
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
@@ -194,6 +195,7 @@ Memory caps:
 | CPU decoded frames | 512 MB, 64 entries | `ByteLru` evicts by measured buffer bytes |
 | GPU textures | 256 MB, 5 entries | `TextureCache` refreshes the current image then evicts LRU |
 | Single frame guard | 120 MP decoded, 250 MP stored | `jpeg.rs` refuses larger ([ADR-0003](docs/adr/0003-contain-decoder-failures-per-image.md)) |
+| Decoding at once | 160 MP stored | `budget.rs`; a larger photo decodes alone ([ADR-0028](docs/adr/0028-limit-the-pixels-being-decoded-at-once.md)) |
 
 The current image is protected from texture eviction unless it is the only entry left.
 The five-entry GPU budget deliberately matches the five screen-fit textures of the

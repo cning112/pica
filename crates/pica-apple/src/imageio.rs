@@ -11,6 +11,7 @@ use objc2_image_io::{
     kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
     kCGImageSourceShouldCacheImmediately, kCGImageSourceThumbnailMaxPixelSize, CGImageSource,
 };
+use pica_core::budget::PixelBudget;
 use pica_core::error::check_cancelled;
 use pica_core::fit::FIT_TARGET_FRACTION;
 use pica_core::formats::{check_size, FormatDecoder, Probe, MAX_DECODE_PIXELS};
@@ -173,6 +174,7 @@ impl Source {
         let scaled = |side: u32| (f64::from(side) * scale).ceil() as u32;
         check_size(scaled(width), scaled(height), MAX_DECODE_PIXELS)?;
 
+        let _room = PixelBudget::shared().reserve(width, height, cancel)?;
         let pixels = self
             .render(Some(wanted), true)
             .ok_or_else(|| PicaError::decode(name, "macOS could not decode this image"))??;
