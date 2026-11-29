@@ -68,17 +68,33 @@ fn exif_in_container(reader: &mut (impl std::io::BufRead + std::io::Seek)) -> Op
 /// reported so the caller can distinguish "no metadata" from "unreadable file".
 fn read_jpeg_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = File::open(path).map_err(|e| PicaError::io(path, e))?;
-    let mut reader = BufReader::new(file);
+    let mut found = None;
+    for_each_jpeg_segment(&mut BufReader::new(file), &[0xE1], |_, payload| {
+        // XMP and other APP1 payloads are passed over.
+        found = payload.strip_prefix(b"Exif\0\0").map(<[u8]>::to_vec);
+        found.is_none()
+    })
+    .map_err(|e| PicaError::io(path, e))?;
+    Ok(found)
+}
 
+/// Calls `visit` with each header segment whose marker is in `wanted`, until it
+/// returns false or the picture data begins. Anything that is not a well formed
+/// JPEG simply ends the walk.
+pub(crate) fn for_each_jpeg_segment(
+    reader: &mut (impl Read + Seek),
+    wanted: &[u8],
+    mut visit: impl FnMut(u8, &[u8]) -> bool,
+) -> std::io::Result<()> {
     let mut magic = [0u8; 2];
     if reader.read_exact(&mut magic).is_err() || magic != [0xFF, 0xD8] {
-        return Ok(None);
+        return Ok(());
     }
 
     loop {
         let mut byte = [0u8; 1];
         if reader.read_exact(&mut byte).is_err() {
-            return Ok(None);
+            return Ok(());
         }
         if byte[0] != 0xFF {
             // Not where a marker should start; resynchronise on the next 0xFF.
@@ -88,7 +104,7 @@ fn read_jpeg_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
         // Skip fill bytes (`0xFF 0xFF ...`) and find the actual marker code.
         let marker = loop {
             if reader.read_exact(&mut byte).is_err() {
-                return Ok(None);
+                return Ok(());
             }
             if byte[0] != 0xFF {
                 break byte[0];
@@ -100,39 +116,27 @@ fn read_jpeg_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
             continue;
         }
         if marker == 0xD9 || marker == 0xDA {
-            // End of image / start of scan: no EXIF found before pixel data.
-            return Ok(None);
+            // End of image / start of scan: the header is over.
+            return Ok(());
         }
 
         let mut len_bytes = [0u8; 2];
         if reader.read_exact(&mut len_bytes).is_err() {
-            return Ok(None);
+            return Ok(());
         }
         let len = u16::from_be_bytes(len_bytes);
         if len < 2 {
-            return Ok(None);
+            return Ok(());
         }
         let payload_len = usize::from(len - 2);
 
-        if marker == 0xE1 {
-            if payload_len > 4 * 1024 * 1024 {
-                reader
-                    .seek(SeekFrom::Current(payload_len as i64))
-                    .map_err(|e| PicaError::io(path, e))?;
-                continue;
-            }
+        if wanted.contains(&marker) {
             let mut payload = vec![0u8; payload_len];
-            if reader.read_exact(&mut payload).is_err() {
-                return Ok(None);
+            if reader.read_exact(&mut payload).is_err() || !visit(marker, &payload) {
+                return Ok(());
             }
-            if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
-                return Ok(Some(tiff.to_vec()));
-            }
-            // XMP or other APP1 payload: keep scanning.
         } else {
-            reader
-                .seek(SeekFrom::Current(payload_len as i64))
-                .map_err(|e| PicaError::io(path, e))?;
+            reader.seek(SeekFrom::Current(payload_len as i64))?;
         }
     }
 }

@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+use pica_core::description;
 use pica_core::library::Original;
 use pica_core::metadata::read_exif_payload;
 use pica_core::{
@@ -65,6 +66,7 @@ impl PhotoLibrary for FolderLibrary {
         Ok(Original {
             frame: self.decoders.decode_full(&path.as_path().into(), cancel)?,
             exif: read_exif_payload(&path)?,
+            description: description::from_jpeg_file(&path)?,
             file_stem: path
                 .file_stem()
                 .unwrap_or_default()

@@ -67,6 +67,7 @@ crates/
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
     src/edit_session.rs      binds edits to their image; debounce + flush policy
     src/export.rs            bakes edits into a new JPEG/PNG file
+    src/description.rs       XMP and IPTC carried into exports
     src/protect.rs           where writing is refused
   pica-apple/                macOS frameworks behind safe interfaces
     src/imageio.rs           HEIC through ImageIO
@@ -363,7 +364,8 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   and rotation are fully wired.
 * **Export** writes a new file with edits baked in on the CPU
   ([ADR-0009](docs/adr/0009-export-bakes-edits-on-the-cpu.md)); it converts to sRGB and
-  carries EXIF but not XMP/IPTC.
+  carries EXIF, plus XMP and IPTC from JPEG sources
+  ([ADR-0029](docs/adr/0029-exports-keep-captions-and-keywords.md)).
 * **Display P3 output** is future work; P3 input is converted to sRGB.
 * **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
   previews are decoded on demand rather than stored.

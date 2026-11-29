@@ -45,6 +45,7 @@ impl PhotoLibrary for OnePicture {
         Ok(Original {
             frame: picture(),
             exif: Some(build_tiff(1, None)),
+            description: Vec::new(),
             file_stem: "2024/05: beach".to_string(),
         })
     }

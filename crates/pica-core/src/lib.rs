@@ -12,6 +12,7 @@ pub mod budget;
 pub mod cache;
 pub mod color;
 pub mod decode;
+pub mod description;
 pub mod edit_session;
 pub mod error;
 pub mod export;

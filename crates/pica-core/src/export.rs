@@ -14,6 +14,7 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use rayon::prelude::*;
 
+use crate::description;
 use crate::error::{check_cancelled, PicaError, Result};
 use crate::formats::{extension_of, require_decoder, DecodedFrame, DecoderRegistry};
 use crate::image_buf::ImageBuf;
@@ -41,12 +42,15 @@ pub fn export(
         extension_of(source).as_deref(),
         Some("jpg" | "jpeg" | "jpe" | "jfif" | "heic" | "heif")
     );
-    let exif = if jpeg {
-        read_exif_payload(source)?
+    let (exif, description) = if jpeg {
+        (
+            read_exif_payload(source)?,
+            description::from_jpeg_file(source)?,
+        )
     } else {
-        None
+        (None, Vec::new())
     };
-    let bytes = render(frame, edits, jpeg, exif, cancel)?;
+    let bytes = render(frame, edits, jpeg, exif, &description, cancel)?;
     let folder = source.parent().unwrap_or(Path::new(""));
     let stem = source.file_stem().unwrap_or_default();
     write_new(folder, stem, if jpeg { "jpg" } else { "png" }, &bytes)
@@ -65,7 +69,14 @@ pub fn export_from_library(
         .library()
         .ok_or_else(|| PicaError::Library("there is no photo library".to_string()))?;
     let original = library.original(item, cancel)?;
-    let bytes = render(original.frame, edits, true, original.exif, cancel)?;
+    let bytes = render(
+        original.frame,
+        edits,
+        true,
+        original.exif,
+        &original.description,
+        cancel,
+    )?;
     // A name from the library must stay a single file name.
     let stem = original.file_stem.replace(['/', '\\', ':'], "-");
     // Before anything is created, folders included.
@@ -80,6 +91,7 @@ fn render(
     edits: &EditStack,
     jpeg: bool,
     exif: Option<Vec<u8>>,
+    description: &[Vec<u8>],
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let image = ImageBuf::from_rgba8(frame.width, frame.height, frame.pixels_rgba8)?;
@@ -88,7 +100,7 @@ fn render(
     let bytes = if jpeg {
         let exif =
             exif.and_then(|tiff| exif_for_export(&tiff, image.dimensions(), !edits.crop.is_full()));
-        encode_jpeg(&image, exif.as_deref())?
+        encode_jpeg(&image, exif.as_deref(), description)?
     } else {
         encode_png(&image)?
     };
@@ -152,7 +164,7 @@ fn tone_table(exposure_ev: f32, contrast: f32) -> [u8; 256] {
     })
 }
 
-fn encode_jpeg(image: &ImageBuf, exif: Option<&[u8]>) -> Result<Vec<u8>> {
+fn encode_jpeg(image: &ImageBuf, exif: Option<&[u8]>, description: &[Vec<u8>]) -> Result<Vec<u8>> {
     let (width, height) = image.dimensions();
     let rgb: Vec<u8> = image
         .rgba8()
@@ -166,10 +178,12 @@ fn encode_jpeg(image: &ImageBuf, exif: Option<&[u8]>) -> Result<Vec<u8>> {
         .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
         .map_err(|e| PicaError::Invalid(format!("could not encode JPEG: {e}")))?;
     let mut out = out.into_inner();
-    if let Some(tiff) = exif {
-        // Directly after the start-of-image marker, where EXIF belongs.
-        out.splice(2..2, build_app1_segment(tiff));
-    }
+    // Directly after the start-of-image marker, EXIF first, as it belongs.
+    let mut header = exif.map(build_app1_segment).unwrap_or_default();
+    description
+        .iter()
+        .for_each(|segment| header.extend_from_slice(segment));
+    out.splice(2..2, header);
     Ok(out)
 }
 

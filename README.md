@@ -33,8 +33,8 @@ never rewritten. It contains no code or assets from Picasa.
   `photo.jpg.sidecar.json`, written atomically, with undo and redo. Your photo is never
   modified.
 * **Export.** `Cmd`/`Ctrl` + `E` writes `photo-edited.jpg` (JPEG and HEIC sources) or
-  `.png` beside the original with the edits applied, keeping EXIF data for the former.
-  Nothing is overwritten.
+  `.png` beside the original with the edits applied, keeping EXIF data for the former, and
+  captions and keywords from JPEG sources. Nothing is overwritten.
 * **Robust against bad files.** A corrupt file says why on its own page without stopping
   the viewer. Decodes over 120 megapixels and files over 250 megapixels are refused.
 * **Careful with your files.** Pica won't overwrite a sidecar it can't read, and writes

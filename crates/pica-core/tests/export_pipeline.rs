@@ -119,3 +119,28 @@ fn a_damaged_source_creates_no_file() {
     .is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn captions_travel_with_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("captioned.jpg");
+    let mut bytes = jpeg(40, 20, [90, 160, 210]);
+    let payload = b"http://ns.adobe.com/xap/1.0/\0<dc:title>Lighthouse</dc:title>";
+    let mut segment = vec![0xFF, 0xE1];
+    segment.extend_from_slice(&(payload.len() as u16 + 2).to_be_bytes());
+    segment.extend_from_slice(payload);
+    bytes.splice(2..2, segment);
+    std::fs::write(&source, &bytes).unwrap();
+
+    let out = export(
+        &DecoderRegistry::new_default(),
+        &source,
+        &EditStack::default(),
+        &false.into(),
+    )
+    .unwrap();
+
+    let written = std::fs::read(&out).unwrap();
+    assert!(contains(&written, b"<dc:title>Lighthouse</dc:title>"));
+    image::open(&out).expect("still a readable JPEG");
+}

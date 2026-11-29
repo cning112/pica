@@ -13,6 +13,8 @@ pub struct Original {
     pub frame: DecodedFrame,
     /// Its EXIF block, TIFF-structured, if it has one.
     pub exif: Option<Vec<u8>>,
+    /// Captions and keywords, as [`crate::description`] segments.
+    pub description: Vec<Vec<u8>>,
     /// The picture's file name without an extension.
     pub file_stem: String,
 }

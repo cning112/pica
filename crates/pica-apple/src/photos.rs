@@ -26,6 +26,7 @@ use objc2_photos::{
     PHImageRequestOptions, PHImageRequestOptionsDeliveryMode, PHImageRequestOptionsResizeMode,
     PHImageRequestOptionsVersion, PHPhotoLibrary,
 };
+use pica_core::description;
 use pica_core::error::check_cancelled;
 use pica_core::fit::FIT_TARGET_FRACTION;
 use pica_core::library::Original;
@@ -386,6 +387,7 @@ impl PhotoLibrary for PhotoKitLibrary {
             Ok(Original {
                 frame,
                 exif: exif_payload_from_bytes(&bytes),
+                description: description::from_jpeg_bytes(&bytes),
                 file_stem: original_stem(&asset).unwrap_or_else(|| item.name.clone()),
             })
         })
