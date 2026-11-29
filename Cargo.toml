@@ -5,7 +5,7 @@ members = ["crates/pica-core", "crates/pica"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/cning112/pica"
 

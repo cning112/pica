@@ -26,7 +26,7 @@ never rewritten. It contains no code or assets from Picasa.
 
 ## Install
 
-You need a stable [Rust toolchain](https://rustup.rs) and a GPU that supports Metal,
+You need [Rust](https://rustup.rs) 1.95 or newer and a GPU that supports Metal,
 Vulkan or DirectX 12.
 
 ```bash
