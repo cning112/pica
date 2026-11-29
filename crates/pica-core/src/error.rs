@@ -23,6 +23,10 @@ pub enum PicaError {
     #[error("unsupported image format: {0}")]
     Unsupported(String),
 
+    /// A write that would have destroyed something (ADR-0011).
+    #[error("{reason}")]
+    Refused { path: PathBuf, reason: String },
+
     #[error("operation cancelled")]
     Cancelled,
 
@@ -35,6 +39,13 @@ impl PicaError {
         Self::Io {
             path: path.as_ref().to_path_buf(),
             source,
+        }
+    }
+
+    pub fn refused(path: impl AsRef<Path>, reason: impl Into<String>) -> Self {
+        Self::Refused {
+            path: path.as_ref().to_path_buf(),
+            reason: reason.into(),
         }
     }
 

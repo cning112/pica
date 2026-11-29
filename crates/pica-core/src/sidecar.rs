@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PicaError, Result};
+use crate::protect::check_writable_beside;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const SIDECAR_SUFFIX: &str = ".sidecar.json";
@@ -189,8 +190,13 @@ pub fn load(image: &Path) -> Result<Option<EditStack>> {
 ///
 /// Order: serialize → unique temp file → write → `sync_all` → `rename` →
 /// best-effort parent-directory fsync. The temp file is removed on failure.
+///
+/// Refuses to write inside a photo library, or over a sidecar this version
+/// cannot fully read (ADR-0011).
 pub fn save_atomic(image: &Path, stack: &EditStack) -> Result<()> {
+    check_writable_beside(image)?;
     let target = sidecar_path(image);
+    check_replaceable(&target)?;
     let mut stack = stack.clone();
     stack.normalize();
 
@@ -215,6 +221,30 @@ pub fn save_atomic(image: &Path, stack: &EditStack) -> Result<()> {
         return Err(PicaError::io(&target, error));
     }
     Ok(())
+}
+
+/// An existing sidecar may only be replaced if nothing in it would be lost.
+fn check_replaceable(sidecar: &Path) -> Result<()> {
+    let bytes = match fs::read(sidecar) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(PicaError::io(sidecar, error)),
+    };
+    let name = sidecar
+        .file_name()
+        .unwrap_or(sidecar.as_os_str())
+        .to_string_lossy();
+    match serde_json::from_slice::<EditStack>(&bytes) {
+        Ok(existing) if existing.version <= SCHEMA_VERSION => Ok(()),
+        Ok(_) => Err(PicaError::refused(
+            sidecar,
+            format!("{name} was written by a newer version of Pica"),
+        )),
+        Err(_) => Err(PicaError::refused(
+            sidecar,
+            format!("{name} is damaged; move it aside to save new edits"),
+        )),
+    }
 }
 
 fn sync_parent_dir(path: &Path) {

@@ -18,6 +18,7 @@ pub mod fit;
 pub mod formats;
 pub mod image_buf;
 pub mod metadata;
+pub mod protect;
 pub mod sidecar;
 
 pub use decode::{DecodeEvent, DecodeLevel, DecodePriority, DecodeService, DecodeTask};

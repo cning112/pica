@@ -27,7 +27,7 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | V3 | resize and maximise the window | 1.0 | unverified | likely impossible to resize on Windows and Linux |
 | V4 | see very large photos at 1:1 | 1.0 | fail | downscaled above 8192 px |
 | **Edit and export** | | | | |
-| E1 | trust that Pica never damages a file it did not create | 1.0 | fail | overwrites unreadable sidecars; writes inside photo libraries |
+| E1 | trust that Pica never damages a file it did not create | 1.0 | unverified | refusals covered by tests; not yet tried in the window |
 | E2 | export an edited copy | 1.0 | unverified | covered by tests; button and shortcut not tried |
 | E3 | crop | decide | missing | everything but the handles exists |
 | E4 | undo an adjustment | 1.0 | missing | "reset" only |

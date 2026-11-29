@@ -17,6 +17,7 @@ use crate::error::{check_cancelled, PicaError, Result};
 use crate::formats::{extension_of, require_decoder, DecoderRegistry};
 use crate::image_buf::ImageBuf;
 use crate::metadata::{build_app1_segment, exif_for_export, read_jpeg_exif_payload};
+use crate::protect::check_writable_beside;
 use crate::sidecar::EditStack;
 
 pub const JPEG_QUALITY: u8 = 92;
@@ -31,6 +32,7 @@ pub fn export(
     edits: &EditStack,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
+    check_writable_beside(source)?;
     let frame = require_decoder(registry, source)?.decode_full(source, cancel)?;
     let image = ImageBuf::from_rgba8(frame.width, frame.height, frame.pixels_rgba8)?;
     let image = bake(image, edits);
