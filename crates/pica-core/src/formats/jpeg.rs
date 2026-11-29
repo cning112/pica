@@ -13,8 +13,11 @@ use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
 use crate::metadata::read_exif;
 
-/// Guard against absurd/malicious dimensions before allocating a full frame.
+/// Largest frame that will be allocated.
 const MAX_DECODE_PIXELS: u64 = 120_000_000;
+/// Largest stored image that will be touched at all: progressive JPEG needs
+/// coefficient buffers for every pixel even when scaled (ADR-0003).
+const MAX_SOURCE_PIXELS: u64 = 250_000_000;
 /// A preview decode fallback target when no usable EXIF thumbnail exists.
 const PREVIEW_FALLBACK_DIM: u32 = 320;
 /// Embedded thumbnails larger than this are treated as suspicious and ignored.
@@ -116,6 +119,7 @@ fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result
     // `info()` reports the *output* size once `scale` has run, so capture the
     // original dimensions first.
     let (source_width, source_height) = (u32::from(info.width), u32::from(info.height));
+    check_size(source_width, source_height, MAX_SOURCE_PIXELS)?;
 
     let (out_w, out_h) = match target {
         DecodeTarget::Full => (info.width, info.height),
@@ -141,12 +145,7 @@ fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result
     if out_w == 0 || out_h == 0 {
         return Err(PicaError::decode(path, "decoded JPEG has a zero dimension"));
     }
-    let output_pixels = u64::from(out_w) * u64::from(out_h);
-    if output_pixels > MAX_DECODE_PIXELS {
-        return Err(PicaError::Invalid(format!(
-            "refusing to decode {out_w}x{out_h} ({output_pixels} px, limit {MAX_DECODE_PIXELS})"
-        )));
-    }
+    check_size(u32::from(out_w), u32::from(out_h), MAX_DECODE_PIXELS)?;
 
     check_cancelled(cancel)?;
     let raw = decoder.decode().map_err(|e| PicaError::decode(path, e))?;
@@ -167,6 +166,16 @@ fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result
         source_width,
         source_height,
     )
+}
+
+fn check_size(width: u32, height: u32, limit: u64) -> Result<()> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > limit {
+        return Err(PicaError::Invalid(format!(
+            "refusing to decode {width}x{height} ({pixels} px, limit {limit})"
+        )));
+    }
+    Ok(())
 }
 
 /// Cheap header-only dimensions of the main image, used to keep preview

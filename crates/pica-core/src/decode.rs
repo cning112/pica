@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -403,7 +404,7 @@ fn worker_loop(
         }
 
         let started = Instant::now();
-        let result = decode_task(&registry, &queued.task);
+        let result = decode_contained(&registry, &queued.task);
         let elapsed = started.elapsed();
 
         // The result may have become stale while it was being computed.
@@ -445,6 +446,25 @@ fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
             active.remove(&key);
         }
     }
+}
+
+/// Runs one job so that a panicking decoder costs that image only (ADR-0003).
+/// Decoders share no mutable state with the service, so unwinding past one
+/// cannot leave anything inconsistent.
+fn decode_contained(registry: &DecoderRegistry, task: &DecodeTask) -> Result<DecodedFrame> {
+    panic::catch_unwind(AssertUnwindSafe(|| decode_task(registry, task))).unwrap_or_else(
+        |payload| {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown reason");
+            Err(PicaError::decode(
+                &task.path,
+                format!("decoder crashed: {reason}"),
+            ))
+        },
+    )
 }
 
 fn decode_task(registry: &DecoderRegistry, task: &DecodeTask) -> Result<DecodedFrame> {
@@ -700,6 +720,72 @@ mod tests {
             .expect("in-flight request should finish");
         assert_eq!(event.task.file_id, 6);
         assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    /// Panics on every decode, like a codec hitting a malformed file.
+    struct PanickingDecoder;
+
+    impl FormatDecoder for PanickingDecoder {
+        fn name(&self) -> &'static str {
+            "BOOM"
+        }
+        fn supports(&self, ext: &str) -> bool {
+            ext == "boom"
+        }
+        fn probe(&self, _path: &Path) -> Result<Probe> {
+            panic!("probe exploded")
+        }
+        fn decode_fast_preview(
+            &self,
+            _path: &Path,
+            _cancel: &AtomicBool,
+        ) -> Result<Option<DecodedFrame>> {
+            panic!("preview exploded")
+        }
+        fn decode_scaled(
+            &self,
+            _path: &Path,
+            _target: DecodeTarget,
+            _cancel: &AtomicBool,
+        ) -> Result<DecodedFrame> {
+            panic!("scaled decode exploded")
+        }
+        fn decode_full(&self, _path: &Path, _cancel: &AtomicBool) -> Result<DecodedFrame> {
+            panic!("full decode exploded")
+        }
+    }
+
+    #[test]
+    fn a_panicking_decoder_reports_an_error_and_the_worker_survives() {
+        let mut registry = DecoderRegistry::new_default();
+        registry.register(Box::new(PanickingDecoder));
+        registry.register(Box::new(FakeDecoder {
+            delay: Duration::ZERO,
+            calls: Arc::default(),
+        }));
+        // One worker: if the panic killed it, nothing else could finish.
+        let svc = DecodeService::new(Arc::new(registry), Some(1), Arc::new(|| {}));
+        let boom = || DecodeTask::new(1, "bad.boom", DecodeLevel::FullRes, DecodeTarget::Full);
+        let wait = || {
+            svc.recv_timeout(Duration::from_secs(5))
+                .expect("every job reports back")
+        };
+
+        svc.submit(boom());
+        let error = wait().result.unwrap_err().to_string();
+        assert!(error.contains("full decode exploded"), "{error}");
+
+        svc.submit(DecodeTask::new(
+            2,
+            "good.fake",
+            DecodeLevel::FullRes,
+            DecodeTarget::Full,
+        ));
+        assert!(wait().result.is_ok());
+
+        // The failed request's slot was released, so it can be asked again.
+        svc.submit(boom());
+        assert!(wait().result.is_err());
     }
 
     #[test]

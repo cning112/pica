@@ -21,8 +21,9 @@ never rewritten. It contains no code or assets from Picasa.
   to sRGB, adjustments run in linear light, and all eight EXIF orientations are honoured.
 * **Non-destructive edits.** Exposure, contrast and rotation are saved next to the photo in
   `photo.jpg.sidecar.json`, written atomically. Your JPEG is never modified.
-* **Capped caches.** Decoded images are cached up to 512 MB and GPU textures up to 256 MB,
-  and files over 120 megapixels are refused.
+* **Robust against bad files.** A corrupt file shows an error without stopping the viewer.
+  Decodes over 120 megapixels and files over 250 megapixels are refused.
+* **Capped caches.** Decoded images are cached up to 512 MB and GPU textures up to 256 MB.
 
 ## Install
 
