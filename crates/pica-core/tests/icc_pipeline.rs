@@ -95,13 +95,17 @@ fn embedded_display_p3_profile_is_transformed_to_srgb() {
     // range and alpha must remain opaque.
     let mean = tagged_frame
         .pixels_rgba8
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| (u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) as f64 / 3.0)
         .sum::<f64>()
         / (tagged_frame.width * tagged_frame.height) as f64;
     assert!((5.0..250.0).contains(&mean), "mean {mean} looks wrong");
     assert!(tagged_frame
         .pixels_rgba8
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|p| p[3] == 255));
 }

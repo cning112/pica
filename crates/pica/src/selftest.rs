@@ -151,7 +151,7 @@ pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
 fn mean(rgba: &[u8]) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0u64;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         sum += (f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2])) / 3.0;
         count += 1;
     }

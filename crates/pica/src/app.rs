@@ -1530,7 +1530,7 @@ fn save_screenshot(
     for row in 0..height {
         let start = (row * row_bytes) as usize;
         let end = start + (width * 4) as usize;
-        for px in mapped[start..end].chunks_exact(4) {
+        for px in mapped[start..end].as_chunks::<4>().0 {
             if swap_red_blue {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             } else {

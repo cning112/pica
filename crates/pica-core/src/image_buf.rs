@@ -65,7 +65,7 @@ impl ImageBuf {
             )));
         }
         let mut rgba8 = Vec::with_capacity(px * 4);
-        for chunk in rgb8.chunks_exact(3) {
+        for chunk in rgb8.as_chunks::<3>().0 {
             rgba8.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
         }
         Self::from_rgba8(width, height, rgba8)
@@ -273,7 +273,12 @@ mod tests {
     }
 
     fn reds(img: &ImageBuf) -> Vec<u8> {
-        img.rgba8().chunks_exact(4).map(|p| p[0]).collect()
+        img.rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect()
     }
 
     #[test]

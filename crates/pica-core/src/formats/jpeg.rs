@@ -266,8 +266,10 @@ fn pixels_to_rgba(
                 return Err(size_mismatch(path, raw.len(), expected_px * 2));
             }
             let luma: Vec<u8> = raw
-                .chunks_exact(2)
-                .map(|c| (u16::from_ne_bytes([c[0], c[1]]) >> 8) as u8)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| (u16::from_ne_bytes(*c) >> 8) as u8)
                 .collect();
             ImageBuf::from_luma8(w, h, &luma)
         }
@@ -279,7 +281,7 @@ fn pixels_to_rgba(
             // conversion: R = C'*K'/255 (same for G/B). Not colour-managed, but
             // CMYK JPEGs are rare and this beats refusing to display them.
             let mut rgba = Vec::with_capacity(expected_px * 4);
-            for px in raw.chunks_exact(4) {
+            for px in raw.as_chunks::<4>().0 {
                 let c = u16::from(px[0]);
                 let m = u16::from(px[1]);
                 let y = u16::from(px[2]);
