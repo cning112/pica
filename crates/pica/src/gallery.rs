@@ -1,26 +1,37 @@
 //! The open photos and the cursor among them.
 //!
-//! Phase 1 works directly on directories: no import step, no database. The
-//! gallery is just a sorted list of supported paths plus a cursor.
+//! Folders are read directly: no import step, no database. The gallery is a
+//! list of photos plus a cursor. Each photo keeps an identifier for as long as
+//! it is open, which is what caches and decode requests are filed under.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use pica_core::protect::is_photo_library;
-use pica_core::DecoderRegistry;
+use pica_core::{DecoderRegistry, LibraryItem, Photo};
 
 use crate::prefetch::{self, Heading};
 use crate::scan::{self, Limits, Skipped};
 
+#[derive(Debug)]
+struct Entry {
+    id: u64,
+    photo: Photo,
+}
+
 #[derive(Debug, Default)]
 pub struct Gallery {
-    paths: Vec<PathBuf>,
-    /// The folder the photos were found under.
-    root: PathBuf,
+    entries: Vec<Entry>,
+    /// Where each identifier is in `entries`.
+    positions: HashMap<u64, usize>,
+    /// The folder the photos were found under; `None` for a photo library.
+    root: Option<PathBuf>,
     index: usize,
     /// Direction of the last move, which steers prefetching.
     heading: Heading,
+    next_id: u64,
 }
 
 impl Gallery {
@@ -40,7 +51,7 @@ impl Gallery {
         let (dir, selected, limits) = if path.is_dir() {
             if is_photo_library(&path) {
                 bail!(
-                    "Pica can’t open photo libraries yet. Export the pictures you \
+                    "Pica can’t open this photo library. Export the pictures you \
                      want to a folder and open that."
                 );
             }
@@ -70,30 +81,61 @@ impl Gallery {
             .and_then(|selected| found.photos.iter().position(|photo| photo == selected))
             .unwrap_or(0);
 
-        self.paths = found.photos;
-        self.root = dir;
-        self.index = index;
+        self.replace(found.photos.into_iter().map(Photo::File), index);
+        self.root = Some(dir);
         self.heading = Heading::Forward;
         Ok(found.skipped)
     }
 
-    /// The current photo's path below the opened folder.
+    /// Shows a photo library, given oldest first, starting at the newest.
+    #[cfg_attr(not(test), allow(dead_code))] // Called once a library can be opened.
+    pub fn show_library(&mut self, items: Vec<LibraryItem>) {
+        let newest = items.len().saturating_sub(1);
+        self.replace(items.into_iter().map(Photo::Library), newest);
+        self.root = None;
+        // From the newest, the way to go is back.
+        self.heading = Heading::Backward;
+    }
+
+    /// Swaps in a new list; every photo gets a fresh identifier.
+    fn replace(&mut self, photos: impl Iterator<Item = Photo>, index: usize) {
+        self.entries = photos
+            .map(|photo| {
+                self.next_id += 1;
+                Entry {
+                    id: self.next_id,
+                    photo,
+                }
+            })
+            .collect();
+        self.positions = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.id, position))
+            .collect();
+        self.index = index;
+    }
+
+    /// The current photo's path below the opened folder, or its library name.
     pub fn current_name(&self) -> Option<String> {
-        let path = self.current()?;
-        Some(
-            path.strip_prefix(&self.root)
+        let photo = self.current()?;
+        Some(match (photo.file(), &self.root) {
+            (Some(path), Some(root)) => path
+                .strip_prefix(root)
                 .unwrap_or(path)
                 .to_string_lossy()
                 .into_owned(),
-        )
+            _ => photo.name(),
+        })
     }
 
     pub fn len(&self) -> usize {
-        self.paths.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn index(&self) -> usize {
@@ -101,26 +143,27 @@ impl Gallery {
     }
 
     pub fn current_id(&self) -> Option<u64> {
-        if self.is_empty() {
-            None
-        } else {
-            Some(self.index as u64)
-        }
+        self.entries.get(self.index).map(|entry| entry.id)
     }
 
-    pub fn current(&self) -> Option<&Path> {
-        self.paths.get(self.index).map(PathBuf::as_path)
+    pub fn current(&self) -> Option<&Photo> {
+        self.entries.get(self.index).map(|entry| &entry.photo)
     }
 
-    pub fn path_at(&self, id: u64) -> Option<&Path> {
-        self.paths.get(id as usize).map(PathBuf::as_path)
+    pub fn photo(&self, id: u64) -> Option<&Photo> {
+        let position = *self.positions.get(&id)?;
+        self.entries.get(position).map(|entry| &entry.photo)
+    }
+
+    pub fn photos(&self) -> impl Iterator<Item = &Photo> {
+        self.entries.iter().map(|entry| &entry.photo)
     }
 
     pub fn set_index(&mut self, index: usize) -> bool {
         if self.is_empty() {
             return false;
         }
-        let index = index.min(self.paths.len() - 1);
+        let index = index.min(self.len() - 1);
         if index == self.index {
             return false;
         }
@@ -129,7 +172,7 @@ impl Gallery {
     }
 
     pub fn next(&mut self) -> bool {
-        if self.is_empty() || self.index + 1 >= self.paths.len() {
+        if self.is_empty() || self.index + 1 >= self.len() {
             return false;
         }
         self.move_to(self.index + 1);
@@ -152,12 +195,17 @@ impl Gallery {
         if self.is_empty() {
             return false;
         }
-        self.set_index(self.paths.len() - 1)
+        self.set_index(self.len() - 1)
     }
 
-    /// The images worth preparing from here, most urgent first.
+    /// The identifiers of the photos worth preparing from here, most urgent
+    /// first.
     pub fn prefetch_window(&self) -> Vec<u64> {
         prefetch::window(self.index as u64, self.len() as u64, self.heading)
+            .into_iter()
+            .filter_map(|position| self.entries.get(position as usize))
+            .map(|entry| entry.id)
+            .collect()
     }
 
     fn move_to(&mut self, index: usize) {
@@ -246,6 +294,42 @@ mod tests {
         assert_eq!(natural_cmp("A", "a"), Ordering::Equal);
     }
 
+    /// The prefetch window as positions in the list.
+    fn window(gallery: &Gallery) -> Vec<usize> {
+        gallery
+            .prefetch_window()
+            .iter()
+            .map(|id| gallery.positions[id])
+            .collect()
+    }
+
+    #[test]
+    fn a_library_opens_on_its_newest_picture() {
+        let items = (1..=6)
+            .map(|n| LibraryItem {
+                id: format!("id-{n}"),
+                name: format!("picture {n}"),
+            })
+            .collect();
+        let mut gallery = Gallery::empty();
+        gallery.show_library(items);
+        assert_eq!(gallery.current_name().unwrap(), "picture 6");
+        assert_eq!(window(&gallery), [5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn identifiers_are_not_reused_by_the_next_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), b"x").unwrap();
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        gallery.load_from(dir.path(), &registry).unwrap();
+        let first = gallery.current_id().unwrap();
+        gallery.load_from(dir.path(), &registry).unwrap();
+        assert_ne!(gallery.current_id(), Some(first));
+        assert!(gallery.photo(first).is_none());
+    }
+
     #[test]
     fn prefetch_window_follows_the_direction_of_travel() {
         let mut gallery = Gallery::empty();
@@ -255,21 +339,21 @@ mod tests {
         }
         let registry = DecoderRegistry::new_default();
         gallery.load_from(dir.path(), &registry).unwrap();
-        assert_eq!(gallery.prefetch_window(), [0, 1, 2, 3]);
+        assert_eq!(window(&gallery), [0, 1, 2, 3]);
 
         gallery.last();
         gallery.prev();
-        assert_eq!(gallery.prefetch_window(), [7, 6, 5, 4, 8]);
+        assert_eq!(window(&gallery), [7, 6, 5, 4, 8]);
         gallery.next();
-        assert_eq!(gallery.prefetch_window(), [8, 7]);
+        assert_eq!(window(&gallery), [8, 7]);
         gallery.set_index(4);
-        assert_eq!(gallery.prefetch_window(), [4, 3, 2, 1, 5]);
+        assert_eq!(window(&gallery), [4, 3, 2, 1, 5]);
 
         // A freshly opened folder looks forward again.
         gallery
             .load_from(&dir.path().join("5.jpg"), &registry)
             .unwrap();
-        assert_eq!(gallery.prefetch_window(), [4, 5, 6, 7, 3]);
+        assert_eq!(window(&gallery), [4, 5, 6, 7, 3]);
     }
 
     #[test]
@@ -293,7 +377,7 @@ mod tests {
             .load_from(Path::new(&name), &registry)
             .expect("bare filenames must resolve against the current directory");
         assert_eq!(
-            gallery.current().and_then(|path| path.file_name()),
+            gallery.current().unwrap().file().unwrap().file_name(),
             Some(name.as_os_str())
         );
     }
@@ -311,7 +395,7 @@ mod tests {
         let mut gallery = Gallery::empty();
         gallery.load_from(&link, &registry).unwrap();
         assert_eq!(gallery.len(), 1);
-        assert_eq!(gallery.current().unwrap(), link);
+        assert_eq!(gallery.current().unwrap().file(), Some(link.as_path()));
     }
 
     #[test]
@@ -369,6 +453,6 @@ mod tests {
             .load_from(&dir.path().join("b.jpg"), &registry)
             .unwrap();
         assert_eq!(gallery.len(), 3);
-        assert_eq!(gallery.current().unwrap().file_name().unwrap(), "b.jpg");
+        assert_eq!(gallery.current().unwrap().name(), "b.jpg");
     }
 }

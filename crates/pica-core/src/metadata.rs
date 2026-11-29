@@ -48,8 +48,17 @@ pub fn read_exif_payload(path: &Path) -> Result<Option<Vec<u8>>> {
         return Ok(Some(payload));
     }
     let file = File::open(path).map_err(|e| PicaError::io(path, e))?;
-    let found = exif::Reader::new().read_from_container(&mut BufReader::new(file));
-    Ok(found.ok().map(|found| found.buf().to_vec()))
+    Ok(exif_in_container(&mut BufReader::new(file)))
+}
+
+/// The EXIF block of an image held in memory.
+pub fn exif_payload_from_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    exif_in_container(&mut std::io::Cursor::new(bytes))
+}
+
+fn exif_in_container(reader: &mut (impl std::io::BufRead + std::io::Seek)) -> Option<Vec<u8>> {
+    let found = exif::Reader::new().read_from_container(reader);
+    found.ok().map(|found| found.buf().to_vec())
 }
 
 /// Scans a JPEG file's header segments and returns the TIFF/EXIF payload.

@@ -15,7 +15,7 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use pica_core::cache::ByteLru;
 use pica_core::decode::{DecodeEvent, DecodeLevel, DecodeService, DecodeTask};
 use pica_core::formats::DecodedFrame;
-use pica_core::{DecodeTarget, DecoderRegistry, EditSession, EditStack, FitSpec};
+use pica_core::{DecodeTarget, DecoderRegistry, EditSession, EditStack, FitSpec, Photo};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -116,6 +116,8 @@ pub struct PicaApp {
     view: ViewState,
 
     edit_session: EditSession,
+    /// Where the edits of library pictures are saved.
+    library_edits: PathBuf,
 
     cursor: Option<Pos2>,
     modifiers: ModifiersState,
@@ -202,6 +204,7 @@ impl PicaApp {
             display: None,
             view: ViewState::default(),
             edit_session,
+            library_edits: platform::library_edits_dir(),
             cursor: None,
             modifiers: ModifiersState::empty(),
             last_click: None,
@@ -452,10 +455,10 @@ impl PicaApp {
             if self.failures.blocks(job.file_id, job.level) {
                 continue;
             }
-            if let Some(path) = self.gallery.path_at(job.file_id) {
+            if let Some(photo) = self.gallery.photo(job.file_id) {
                 decode.submit(DecodeTask::new(
                     job.file_id,
-                    path.to_path_buf(),
+                    photo.clone(),
                     job.level,
                     job.target,
                 ));
@@ -483,8 +486,8 @@ impl PicaApp {
     fn fit_for(&self, file_id: u64) -> FitSpec {
         let edits = self
             .gallery
-            .path_at(file_id)
-            .map(|path| self.edit_session.stack_for(path))
+            .photo(file_id)
+            .map(|photo| self.edit_session.stack_for(&self.edit_key(photo)))
             .unwrap_or_default();
         let viewport = self.viewport();
         FitSpec::new(viewport.width() as u32, viewport.height() as u32, &edits)
@@ -503,13 +506,13 @@ impl PicaApp {
         {
             return;
         }
-        let Some(path) = self.gallery.path_at(file_id) else {
+        let Some(photo) = self.gallery.photo(file_id) else {
             return;
         };
         if let Some(decode) = &self.decode {
             decode.submit(DecodeTask::new(
                 file_id,
-                path.to_path_buf(),
+                photo.clone(),
                 DecodeLevel::FullRes,
                 DecodeTarget::Full,
             ));
@@ -592,10 +595,15 @@ impl PicaApp {
     /// Opens the current image's edit session. `EditSession::open` flushes the
     /// *previous* image first, so this is safe after the gallery cursor moved.
     fn load_edits_for_current(&mut self) {
-        let image = self.gallery.current().map(Path::to_path_buf);
-        if let Some(warning) = self.edit_session.open(image) {
+        let key = self.gallery.current().map(|photo| self.edit_key(photo));
+        if let Some(warning) = self.edit_session.open(key) {
             self.show_error(warning);
         }
+    }
+
+    /// The path whose sidecar holds `photo`'s edits.
+    fn edit_key(&self, photo: &Photo) -> PathBuf {
+        photo.edit_key(&self.library_edits)
     }
 
     fn mark_edited(&mut self) {
@@ -610,9 +618,14 @@ impl PicaApp {
 
     fn report_save_failures(&mut self) {
         for failure in self.edit_session.take_failures() {
+            // A library picture's edit file is named after its identifier.
+            let name = self
+                .gallery
+                .photos()
+                .find(|photo| self.edit_key(photo) == failure.image)
+                .map_or_else(|| file_name(&failure.image), Photo::name);
             self.show_error(format!(
-                "Edits to {} were not saved: {}",
-                file_name(&failure.image),
+                "Edits to {name} were not saved: {}",
                 failure.message
             ));
         }
@@ -620,7 +633,7 @@ impl PicaApp {
 
     /// Writes an edited copy of the current image on a background thread.
     fn start_export(&mut self) {
-        let Some(source) = self.gallery.current().map(Path::to_path_buf) else {
+        let Some(photo) = self.gallery.current().cloned() else {
             return;
         };
         let edits = self.edit_session.stack().clone();
@@ -628,9 +641,14 @@ impl PicaApp {
         let wake = move || {
             let _ = proxy.send_event(UserEvent::ExportFinished);
         };
-        let status = format!("Exporting {}…", file_name(&source));
-        self.exports
-            .start(self.registry.clone(), source, edits, wake);
+        let status = format!("Exporting {}…", photo.name());
+        self.exports.start(
+            self.registry.clone(),
+            photo,
+            edits,
+            platform::export_dir(),
+            wake,
+        );
         self.set_status(status);
     }
 
@@ -658,8 +676,7 @@ impl PicaApp {
         let title = self
             .gallery
             .current()
-            .and_then(|path| path.file_name())
-            .map(|name| format!("Pica — {}", name.to_string_lossy()))
+            .map(|photo| format!("Pica — {}", photo.name()))
             .unwrap_or_else(|| "Pica".to_string());
         window.set_title(&title);
     }

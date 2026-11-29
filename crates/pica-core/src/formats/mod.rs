@@ -9,11 +9,14 @@ mod raster;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::error::{PicaError, Result};
 use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
+use crate::library::PhotoLibrary;
 use crate::metadata::ExifInfo;
+use crate::photo::{LibraryItem, Photo};
 
 pub use jpeg::JpegFormat;
 pub use raster::RasterFormat;
@@ -121,9 +124,11 @@ pub trait FormatDecoder: Send + Sync {
     fn decode_full(&self, path: &Path, cancel: &AtomicBool) -> Result<DecodedFrame>;
 }
 
-/// Maps file extensions to decoders.
+/// Where pixels come from: a decoder for each file extension, and the system
+/// photo library if there is one.
 pub struct DecoderRegistry {
     decoders: Vec<Box<dyn FormatDecoder>>,
+    library: Option<Arc<dyn PhotoLibrary>>,
 }
 
 impl Default for DecoderRegistry {
@@ -136,11 +141,63 @@ impl DecoderRegistry {
     pub fn new_default() -> Self {
         Self {
             decoders: vec![Box::new(JpegFormat), Box::new(RasterFormat)],
+            library: None,
         }
     }
 
     pub fn register(&mut self, decoder: Box<dyn FormatDecoder>) {
         self.decoders.push(decoder);
+    }
+
+    pub fn set_library(&mut self, library: Arc<dyn PhotoLibrary>) {
+        self.library = Some(library);
+    }
+
+    pub fn library(&self) -> Option<&Arc<dyn PhotoLibrary>> {
+        self.library.as_ref()
+    }
+
+    /// The library holding `item`.
+    fn library_for(&self, item: &LibraryItem) -> Result<&dyn PhotoLibrary> {
+        self.library.as_deref().ok_or_else(|| {
+            PicaError::Library(format!(
+                "there is no photo library to read {} from",
+                item.name
+            ))
+        })
+    }
+
+    /// Level 0 for any photo; see [`FormatDecoder::decode_fast_preview`].
+    pub fn decode_preview(
+        &self,
+        photo: &Photo,
+        cancel: &AtomicBool,
+    ) -> Result<Option<DecodedFrame>> {
+        match photo {
+            Photo::File(path) => require_decoder(self, path)?.decode_fast_preview(path, cancel),
+            Photo::Library(item) => self.library_for(item)?.preview(item, cancel),
+        }
+    }
+
+    /// Level 1 for any photo; see [`FormatDecoder::decode_scaled`].
+    pub fn decode_scaled(
+        &self,
+        photo: &Photo,
+        target: DecodeTarget,
+        cancel: &AtomicBool,
+    ) -> Result<DecodedFrame> {
+        match photo {
+            Photo::File(path) => require_decoder(self, path)?.decode_scaled(path, target, cancel),
+            Photo::Library(item) => self.library_for(item)?.scaled(item, target, cancel),
+        }
+    }
+
+    /// Every pixel of any photo.
+    pub fn decode_full(&self, photo: &Photo, cancel: &AtomicBool) -> Result<DecodedFrame> {
+        match photo {
+            Photo::File(path) => require_decoder(self, path)?.decode_full(path, cancel),
+            Photo::Library(item) => Ok(self.library_for(item)?.original(item, cancel)?.frame),
+        }
     }
 
     pub fn decoder_for(&self, path: &Path) -> Option<&dyn FormatDecoder> {

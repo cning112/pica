@@ -1,5 +1,8 @@
 //! What this platform adds to Pica.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
+
 use pica_core::DecoderRegistry;
 
 /// Every format Pica can show here.
@@ -12,10 +15,60 @@ pub fn decoders() -> DecoderRegistry {
     registry
 }
 
+/// Where the edits of library pictures are kept. `PICA_DATA_DIR` moves Pica's
+/// data folder.
+pub fn library_edits_dir() -> PathBuf {
+    data_dir(std::env::consts::OS, |name| std::env::var_os(name)).join("library-edits")
+}
+
+/// Where copies of library pictures are written. `PICA_EXPORT_DIR` overrides it.
+pub fn export_dir() -> PathBuf {
+    let env = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(dir) = env("PICA_EXPORT_DIR") {
+        return dir.into();
+    }
+    let home = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    home.map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("Pictures")
+        .join("Pica Exports")
+}
+
+fn data_dir(os: &str, env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    let var = |name: &str| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(dir) = var("PICA_DATA_DIR") {
+        return dir;
+    }
+    let found = match os {
+        "macos" => var("HOME").map(|home| home.join("Library/Application Support/Pica")),
+        "windows" => var("APPDATA").map(|data| data.join("Pica")),
+        _ => var("XDG_DATA_HOME")
+            .or_else(|| var("HOME").map(|home| home.join(".local/share")))
+            .map(|data| data.join("pica")),
+    };
+    found.unwrap_or_else(|| std::env::temp_dir().join("pica"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn data_lives_where_each_platform_expects() {
+        let home = |name: &str| (name == "HOME").then(|| OsString::from("/home/me"));
+        assert_eq!(
+            data_dir("macos", home),
+            Path::new("/home/me/Library/Application Support/Pica")
+        );
+        assert_eq!(
+            data_dir("linux", home),
+            Path::new("/home/me/.local/share/pica")
+        );
+    }
 
     #[test]
     fn heic_is_viewable_on_macos_only() {

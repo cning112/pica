@@ -27,6 +27,10 @@ pub enum PicaError {
     #[error("{reason}")]
     Refused { path: PathBuf, reason: String },
 
+    /// A system photo library could not do what was asked.
+    #[error("{0}")]
+    Library(String),
+
     #[error("operation cancelled")]
     Cancelled,
 

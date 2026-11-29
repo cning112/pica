@@ -17,7 +17,9 @@ pub mod export;
 pub mod fit;
 pub mod formats;
 pub mod image_buf;
+pub mod library;
 pub mod metadata;
+pub mod photo;
 pub mod protect;
 pub mod sidecar;
 
@@ -27,6 +29,8 @@ pub use error::{PicaError, Result};
 pub use fit::{DecodeTarget, FitSpec};
 pub use formats::{DecodedFrame, DecoderRegistry, FormatDecoder, Probe};
 pub use image_buf::ImageBuf;
+pub use library::PhotoLibrary;
+pub use photo::{LibraryItem, Photo};
 pub use sidecar::{CropRect, EditStack, SidecarWriter, WriteFailure};
 
 /// Semantic version of the core crate.
