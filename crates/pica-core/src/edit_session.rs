@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::sidecar::{self, EditStack, SidecarWriter};
+use crate::sidecar::{self, EditStack, FailureWaker, SidecarWriter, WriteFailure};
 
 /// One image's editable state plus the machinery that persists it.
 pub struct EditSession {
@@ -28,14 +28,26 @@ impl EditSession {
     /// Spawns the sidecar writer. `debounce` is how long edits settle before an
     /// automatic save; callers may still force a flush at any time.
     pub fn new(debounce: Duration) -> Self {
+        Self::with_waker(debounce, std::sync::Arc::new(|| {}))
+    }
+
+    /// Like [`Self::new`]; `wake` fires (on the writer thread) when a save has
+    /// failed and [`Self::take_failures`] has something to report.
+    pub fn with_waker(debounce: Duration, wake: FailureWaker) -> Self {
         Self {
-            writer: SidecarWriter::spawn(),
+            writer: SidecarWriter::with_waker(wake),
             image: None,
             stack: EditStack::default(),
             dirty: false,
             last_change: None,
             debounce,
         }
+    }
+
+    /// Saves that failed since the last call. Their edits stay readable until
+    /// the session shuts down.
+    pub fn take_failures(&self) -> Vec<WriteFailure> {
+        self.writer.take_failures()
     }
 
     pub fn image(&self) -> Option<&Path> {
@@ -192,6 +204,41 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, b"not really a jpeg").unwrap();
         path
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_and_the_edit_survives_switching_away() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok = image(dir.path(), "ok.jpg");
+        // Writing next to an image in a folder that does not exist must fail.
+        let gone = dir.path().join("removed").join("gone.jpg");
+
+        let (woke, wakes) = mpsc::channel();
+        let woke = std::sync::Mutex::new(woke);
+        let mut session = EditSession::with_waker(
+            Duration::from_millis(300),
+            std::sync::Arc::new(move || {
+                let _ = woke.lock().unwrap().send(());
+            }),
+        );
+        session.open(Some(gone.clone()));
+        session.stack_mut().rotation_quarters = 1;
+        session.mark_edited();
+        session.open(Some(ok));
+
+        wakes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the failure wakes the owner");
+        let failures = session.take_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].image, gone);
+        assert!(!failures[0].message.is_empty());
+        assert!(session.take_failures().is_empty());
+
+        session.open(Some(gone));
+        assert_eq!(session.stack().rotation_quarters, 1);
     }
 
     #[test]

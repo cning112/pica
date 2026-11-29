@@ -159,7 +159,7 @@ Memory caps:
 |---|---|---|
 | CPU decoded frames | 512 MB, 64 entries | `ByteLru` evicts by measured buffer bytes |
 | GPU textures | 256 MB, 5 entries | `TextureCache` refreshes the current image then evicts LRU |
-| Single frame guard | 120 MP | `jpeg.rs` refuses larger decodes |
+| Single frame guard | 120 MP decoded, 250 MP stored | `jpeg.rs` refuses larger ([ADR-0003](docs/adr/0003-contain-decoder-failures-per-image.md)) |
 
 The current image is protected from texture eviction unless it is the only entry left.
 The five-entry GPU budget deliberately matches the five screen-fit textures (current plus
@@ -216,6 +216,8 @@ surface today.
   thread. Navigation, focus loss and quit flush immediately.
 * `SidecarWriter` keeps an in-memory overlay of queued writes. Reopening an image before
   its `fsync` completes reads the queued stack, not a stale sidecar.
+* A failed write is shown to the user and the edit stack is kept for the session
+  ([ADR-0004](docs/adr/0004-report-failed-sidecar-writes.md)).
 * Originals are never modified. Unknown JSON fields are ignored by serde; values are
   clamped on load and before every save.
 

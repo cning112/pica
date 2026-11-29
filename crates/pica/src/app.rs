@@ -37,6 +37,8 @@ const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 18, 235);
 #[derive(Debug, Clone, Copy)]
 pub enum UserEvent {
     DecodeReady,
+    /// A sidecar write failed on the writer thread.
+    SaveFailed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,6 +132,14 @@ impl PicaApp {
             }
         }
 
+        let save_failed = proxy.clone();
+        let edit_session = EditSession::with_waker(
+            SIDECAR_DEBOUNCE,
+            Arc::new(move || {
+                let _ = save_failed.send_event(UserEvent::SaveFailed);
+            }),
+        );
+
         Self {
             proxy,
             window: None,
@@ -145,7 +155,7 @@ impl PicaApp {
             textures: TextureCache::with_default_budget(),
             display: None,
             view: ViewState::default(),
-            edit_session: EditSession::new(SIDECAR_DEBOUNCE),
+            edit_session,
             cursor: None,
             modifiers: ModifiersState::empty(),
             last_click: None,
@@ -505,6 +515,21 @@ impl PicaApp {
             self.request_prefetch();
         }
         self.request_redraw();
+    }
+
+    fn report_save_failures(&mut self) {
+        for failure in self.edit_session.take_failures() {
+            let name = failure
+                .image
+                .file_name()
+                .unwrap_or(failure.image.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            self.show_error(format!(
+                "Edits to {name} were not saved: {}",
+                failure.message
+            ));
+        }
     }
 
     fn persist_edits_now(&mut self) {
@@ -1159,8 +1184,11 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
-        self.drain_decode_results();
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::DecodeReady => self.drain_decode_results(),
+            UserEvent::SaveFailed => self.report_save_failures(),
+        }
         self.request_redraw();
     }
 

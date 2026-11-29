@@ -25,7 +25,7 @@ pub use error::{PicaError, Result};
 pub use fit::{DecodeTarget, FitSpec};
 pub use formats::{DecodedFrame, DecoderRegistry, FormatDecoder, Probe};
 pub use image_buf::ImageBuf;
-pub use sidecar::{CropRect, EditStack, SidecarWriter};
+pub use sidecar::{CropRect, EditStack, SidecarWriter, WriteFailure};
 
 /// Semantic version of the core crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
