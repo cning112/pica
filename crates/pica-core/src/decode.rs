@@ -231,8 +231,9 @@ impl DecodeService {
 
     /// Enqueues a job.
     ///
-    /// If a queued or running request for the same file and level already
-    /// satisfies this target, this is a no-op: restarting it would throw away
+    /// If a request for the same file and level that already satisfies this
+    /// target is queued, running, or finished but not yet collected, this is a
+    /// no-op: restarting it would throw away
     /// useful work — and with a non-abortable full-res decode, do so again and
     /// again during key-repeat navigation. Otherwise (e.g. the window grew or
     /// the image was rotated) the new request replaces and cancels the old one.
@@ -328,12 +329,29 @@ impl DecodeService {
 
     /// Non-blocking result poll; call from the event loop.
     pub fn try_next(&self) -> Option<DecodeEvent> {
-        self.results.try_recv().ok()
+        self.results
+            .try_recv()
+            .ok()
+            .map(|event| self.collect(event))
     }
 
     /// Blocking wait with timeout, primarily for tests and batch tools.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<DecodeEvent> {
-        self.results.recv_timeout(timeout).ok()
+        self.results
+            .recv_timeout(timeout)
+            .ok()
+            .map(|event| self.collect(event))
+    }
+
+    /// A request stays active until its result is handed out; otherwise a
+    /// caller that re-plans before reading the result would decode it twice.
+    fn collect(&self, event: DecodeEvent) -> DecodeEvent {
+        retire(
+            &self.shared,
+            (event.task.file_id, event.task.level),
+            &event.task.cancel_token,
+        );
+        event
     }
 
     /// Drains all currently available results.
@@ -419,6 +437,7 @@ fn worker_loop(
             }
         }
 
+        // The request stays active until the result is collected.
         if results
             .send(DecodeEvent {
                 task: queued.task,
@@ -427,16 +446,14 @@ fn worker_loop(
             })
             .is_err()
         {
-            retire(&shared, key, &token);
             return;
         }
-        retire(&shared, key, &token);
         wake();
     }
 }
 
-/// Removes a finished request from the active map, but only if it is still the
-/// request that this worker owns. A newer submission may have replaced it.
+/// Removes a request from the active map, but only if it is still the one that
+/// holds `token`. A newer submission may have replaced it.
 fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
     if let Ok(mut active) = shared.active.lock() {
         if active
@@ -786,6 +803,26 @@ mod tests {
         // The failed request's slot was released, so it can be asked again.
         svc.submit(boom());
         assert!(wait().result.is_err());
+    }
+
+    #[test]
+    fn a_finished_but_uncollected_result_still_coalesces() {
+        let (svc, calls) = service(0);
+        let task = || DecodeTask::new(3, "x.fake", DecodeLevel::FullRes, DecodeTarget::Full);
+        svc.submit(task());
+        // Wait until the result is sitting in the channel, unread.
+        while svc.results.is_empty() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        svc.submit(task());
+        assert!(svc.recv_timeout(Duration::from_secs(2)).is_some());
+        assert!(svc.recv_timeout(Duration::from_millis(200)).is_none());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+
+        // Once collected, the same request decodes again.
+        svc.submit(task());
+        assert!(svc.recv_timeout(Duration::from_secs(2)).is_some());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
     }
 
     #[test]
