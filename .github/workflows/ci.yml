@@ -79,7 +79,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: ./scripts/bundle-macos.sh
+      - run: rustup target add x86_64-apple-darwin
+      - run: ./scripts/bundle-macos.sh --universal
+      - name: Check that both processors are in the app
+        run: lipo target/Pica.app/Contents/MacOS/pica -verify_arch arm64 x86_64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Pica-macos

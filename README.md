@@ -57,8 +57,10 @@ cd pica
 Move `Pica.app` to Applications and Finder offers it under **Open With** for pictures and
 folders.
 
-CI attaches the same bundle to each of its runs. It is not signed with a Developer ID, so
-macOS blocks a downloaded copy until you allow it in System Settings → Privacy & Security.
+Releases and CI runs carry a bundle for both Apple silicon and Intel. It is not signed with
+a Developer ID, so macOS blocks a downloaded copy until you allow it in System Settings →
+Privacy & Security. To make a release, push a tag matching the version, such as `v0.1.0`;
+a draft appears for you to check and publish.
 
 Anywhere, install the command:
 
