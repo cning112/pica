@@ -24,7 +24,7 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | **View** | | | | |
 | V1 | see the photo without panels over it | 1.0 | pass | controls hide when the pointer rests |
 | V2 | use full screen, and leave it with Esc | 1.0 | pass | run as commands; keys not pressed by hand |
-| V3 | resize and maximise the window | 1.0 | unverified | likely impossible to resize on Windows and Linux |
+| V3 | resize and maximise the window | 1.0 | unverified | resize, maximise and move tested on Linux in CI; not yet on macOS or Windows |
 | V4 | see very large photos at 1:1 | 1.0 | pass | up to 120 megapixels; larger ones show at screen size |
 | V5 | leave Pica open without it draining the battery | 1.0 | pass | draws only when something changes |
 | **Edit and export** | | | | |
@@ -37,5 +37,5 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | F2 | find out why Pica did not start or crashed | 1.0 | pass | log file and failed-start exit tried; the dialog not yet seen |
 | F3 | keep using Pica after the GPU is reset | 1.0 | pass | tried by destroying the device; not by a real driver reset |
 | **Install** | | | | |
-| I1 | download Pica and double-click it | 1.0 | unverified | the macOS app builds and launches; only CI artifacts, no published release |
+| I1 | download Pica and double-click it | 1.0 | unverified | a version tag drafts a release; none published or downloaded yet, and Intel untried |
 | I2 | run it without security warnings | later | missing | needs an Apple developer certificate, and there is none |

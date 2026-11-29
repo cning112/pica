@@ -1577,7 +1577,8 @@ impl PicaApp {
         }
 
         // Exposure / contrast / rotation controls.
-        let show_adjust = show_chrome && !empty && !failed;
+        // The shortcut list covers the same ground in a small window.
+        let show_adjust = show_chrome && !empty && !failed && !self.chrome.help;
         let before = self.edit_session.stack().clone();
         let (mut drag_began, mut dragging) = (false, false);
         if show_adjust {
@@ -1689,14 +1690,21 @@ impl PicaApp {
                         .corner_radius(8.0)
                         .inner_margin(Margin::symmetric(22, 18))
                         .show(ui, |ui| {
-                            egui::Grid::new("pica-shortcuts")
-                                .spacing(Vec2::new(24.0, 6.0))
+                            // A small window scrolls the list.
+                            egui::ScrollArea::vertical()
+                                .max_height((screen.height() - 90.0).max(80.0))
                                 .show(ui, |ui| {
-                                    for (keys, action) in shortcuts(has_library) {
-                                        ui.label(RichText::new(keys).size(12.0).color(ACCENT));
-                                        ui.label(RichText::new(action).size(12.0));
-                                        ui.end_row();
-                                    }
+                                    egui::Grid::new("pica-shortcuts")
+                                        .spacing(Vec2::new(24.0, 6.0))
+                                        .show(ui, |ui| {
+                                            for (keys, action) in shortcuts(has_library) {
+                                                ui.label(
+                                                    RichText::new(keys).size(12.0).color(ACCENT),
+                                                );
+                                                ui.label(RichText::new(action).size(12.0));
+                                                ui.end_row();
+                                            }
+                                        });
                                 });
                         });
                 });
@@ -1935,6 +1943,10 @@ impl PicaApp {
 
     /// Shows a resize cursor while the pointer is on a frameless edge.
     fn track_edge(&mut self, window: &Window, position: Pos2) {
+        // macOS resizes at the edges by itself, so a press there stays ours.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         let size = window.inner_size();
         let margin = edges::MARGIN * window.scale_factor() as f32;
         let edge = (!self.fullscreen && !window.is_maximized())
@@ -1943,8 +1955,7 @@ impl PicaApp {
                 edges::at((position.x, position.y), size, margin)
             })
             .flatten();
-        // macOS shows its own cursors at the edges.
-        if edge != self.edge && !cfg!(target_os = "macos") {
+        if edge != self.edge {
             window.set_cursor(edge.map_or(CursorIcon::Default, edges::cursor));
         }
         self.edge = edge;
@@ -2159,7 +2170,6 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                             && position.y < top_bar;
 
                         if let Some(edge) = self.edge {
-                            // macOS resizes by itself and says it cannot.
                             let _ = window.drag_resize_window(edge);
                         } else if position.y < top_bar && !over_close_button {
                             self.press_title_strip(&window, position);

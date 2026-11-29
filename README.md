@@ -11,9 +11,10 @@ never rewritten. It contains no code or assets from Picasa.
 
 ![Pica showing a test image](docs/screenshot.png)
 
-> **Status: early development, not yet production ready.** Windows have only been tried on
-> macOS (Apple Silicon), and there are no published downloads.
-> [The release checklist](docs/RELEASE.md) shows what works and what is missing.
+> **Status: early development, not yet production ready.** The window has been tried on
+> macOS (Apple silicon) and, automatically, on Linux under X11, not on Windows. Apple Photos
+> has not been tried against a real library, and there are no published downloads.
+> [The release checklist](docs/RELEASE.md) shows what works and what is untried.
 
 ## Features
 
@@ -22,7 +23,7 @@ never rewritten. It contains no code or assets from Picasa.
   macOS).
 * **The photo comes first.** Controls appear when the pointer moves and then get out of the
   way. Press `?` for the shortcuts.
-* **Fast folder browsing.** The current photo and two on each side are decoded and uploaded
+* **Fast browsing.** The current photo, three ahead and one behind are decoded and uploaded
   ahead of time. An embedded thumbnail appears first, then a version sized for the window;
   full resolution is decoded only when you zoom in.
 * **Common formats.** JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, plus HEIC on
@@ -122,9 +123,10 @@ computer.
 
 ## Not there yet
 
-AVIF and camera RAW, a thumbnail grid and library, crop handles (the
-data model, renderer and export already support crop), wide-gamut output,
-and packaged releases. [HANDOFF.md](HANDOFF.md) tracks the plan.
+Photo information, a thumbnail grid and library, crop handles (the data model, renderer and
+export already support crop), AVIF and camera RAW, animated GIF, Apple Photos albums and
+videos, wide-gamut output, and signed or published releases.
+[HANDOFF.md](HANDOFF.md) tracks the plan.
 
 ## Development
 

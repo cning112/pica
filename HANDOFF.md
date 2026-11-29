@@ -6,7 +6,8 @@ This file is the practical state-of-the-world for whoever continues the work.
 ## Where things stand
 
 Pica is a usable viewer with basic non-destructive editing and export. Real windows have
-been tried only on macOS (Apple Silicon). Design decisions are recorded in `docs/adr/`;
+been tried on macOS (Apple Silicon) and, by script, on Linux under X11. [`docs/RELEASE.md`](docs/RELEASE.md)
+says what has been tried. Design decisions are recorded in `docs/adr/`;
 write the ADR before implementing a new one.
 
 ```bash
@@ -21,23 +22,29 @@ cargo run -p pica-core --example make_samples
 
 What works:
 
-* borderless dark window, drag the top strip to move, `Close`/`Esc` to quit;
+* borderless dark window: drag the top strip to move, double-click it to maximise, resize
+  at the edges, `Close`/`Esc` to quit;
 * recursive background folder scan, kept up to date as files change, with natural sorting
   and a report of what was skipped; system open dialog, drag-and-drop, keyboard
   navigation;
 * controls that hide when idle, a shortcut sheet, drawing only on change;
 * decode failures shown on their own photo; refused writes over unreadable sidecars and
-  inside photo libraries; a log file and panic report; a macOS app bundle;
-* JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, EXIF orientation, ICC → sRGB;
+  inside photo libraries; a log file and panic report; a universal macOS app bundle and a
+  draft release from a version tag; "Open With" from Finder;
+* Apple Photos, read only; moving files to the Trash and showing them in the file manager;
+* rebuilding graphics after a lost device, and tiles for images larger than a texture;
+* JPEG, PNG, GIF (first frame), WebP, BMP, TIFF and, on macOS, HEIC; EXIF orientation,
+  ICC → sRGB;
 * three-tier decode queue with priority, cancellation, coalescing and panic containment;
 * prefetch three ahead and one behind, started before the window exists;
 * screen-size decodes sized for the viewport, crop and rotation; full size only on zoom;
-* CPU 512 MB / 64-entry and GPU 256 MB / 5-entry LRUs;
+* CPU 512 MB / 64-entry and GPU 256 MB / 5-entry LRUs, and a limit on the pixels decoding
+  at once;
 * fit, cursor-anchored zoom, pan clamping, 1:1 zoom, double-click zoom;
-* exposure, contrast, rotation (crop in the data model, shader and export);
+* exposure, contrast, rotation (crop in the data model, shader and export), undo and redo;
 * image-bound `EditSession` with debounced, atomic `.sidecar.json` persistence and
   visible save failures;
-* export to a new JPEG/PNG with edits applied and EXIF carried over;
+* export to a new JPEG/PNG with edits applied, EXIF, XMP and IPTC carried over;
 * headless GPU self-test: rotation and crop pixel-exact, export matching the shader.
 
 ## Continuous integration
