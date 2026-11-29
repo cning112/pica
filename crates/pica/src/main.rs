@@ -10,6 +10,7 @@
 mod app;
 mod chrome;
 mod commands;
+mod diagnostics;
 mod exports;
 mod failures;
 mod gallery;
@@ -19,7 +20,8 @@ mod scan;
 mod selftest;
 mod view;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use app::{PicaApp, UserEvent};
@@ -81,15 +83,6 @@ impl Args {
     }
 }
 
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
-}
-
 fn print_help() {
     println!(
         "Pica — fast, colour-managed photo viewer\n\n\
@@ -114,18 +107,67 @@ fn print_help() {
     );
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse()?;
-    init_tracing();
+fn main() -> ExitCode {
+    let args = match Args::parse() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("pica: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let log = diagnostics::init();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        "starting"
+    );
 
     if let Some(image) = args.selftest {
-        return selftest::run(&image, &args.out);
+        return match selftest::run(&image, &args.out) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!("self-test failed: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
+    match view(args.path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report_failed_start(&format!("{error:#}"), log.as_deref());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn view(path: Option<PathBuf>) -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut app = PicaApp::new(proxy, args.path);
+    let mut app = PicaApp::new(proxy, path);
     event_loop.run_app(&mut app)?;
-    Ok(())
+    match app.take_start_failure() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Someone who started Pica without a terminal only sees a dialog.
+fn report_failed_start(error: &str, log: Option<&Path>) {
+    tracing::error!("Pica could not start: {error}");
+    // A scripted run has nobody to dismiss it.
+    if std::env::var_os("PICA_SMOKE_MS").is_some() {
+        return;
+    }
+    let details = match log {
+        Some(log) => format!("{error}\n\nDetails are in {}", log.display()),
+        None => error.to_string(),
+    };
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Pica could not start")
+        .set_description(details)
+        .show();
 }

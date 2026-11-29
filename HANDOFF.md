@@ -78,6 +78,9 @@ Useful development hooks:
 | `PICA_SMOKE_COMMANDS=next,export` | run commands in the window before the screenshot (names from `commands.rs`) |
 | `PICA_SCREENSHOT=/tmp/ui.png` | after ~400 ms, save the composed frame; renders offscreen when the window is occluded |
 | `RUST_LOG` | `tracing` filter |
+| `PICA_LOG_DIR` | write the log file here instead of the platform's log folder |
+| `PICA_DEBUG=1` | show decode time and cache figures in the title bar |
+| `PICA_SMOKE_FAIL_START=1` | fail graphics setup, to check how that is reported |
 
 If `~/.cargo` is not writable (sandboxed agent), build with
 `CARGO_HOME="$PWD/.cargo-home"` — that directory is gitignored.

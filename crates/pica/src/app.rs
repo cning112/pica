@@ -132,6 +132,8 @@ pub struct PicaApp {
     retry_render_at: Option<Instant>,
     /// When egui wants to draw again, for tooltips and the like.
     ui_repaint_at: Option<Instant>,
+    /// Why the window never opened.
+    start_failure: Option<anyhow::Error>,
     resize_settle_at: Option<Instant>,
     /// The current image's fit specification as of the last prefetch plan, so an
     /// edit re-plans only when it changes how many pixels the view needs.
@@ -217,6 +219,7 @@ impl PicaApp {
             frames_rendered: 0,
             retry_render_at: None,
             ui_repaint_at: None,
+            start_failure: None,
             resize_settle_at: None,
             planned_fit: None,
             expected_viewport: (1, 1),
@@ -230,6 +233,11 @@ impl PicaApp {
             chrome_drawn: false,
             debug: std::env::var_os("PICA_DEBUG").is_some(),
         }
+    }
+
+    /// Why the window never opened, if it did not.
+    pub fn take_start_failure(&mut self) -> Option<anyhow::Error> {
+        self.start_failure.take()
     }
 
     /// Starts decoding the first image before the window exists, which is the
@@ -248,6 +256,11 @@ impl PicaApp {
     }
 
     fn init_gpu(&mut self, window: Arc<Window>) -> Result<()> {
+        // Lets a smoke run check how a failed start is reported.
+        anyhow::ensure!(
+            std::env::var_os("PICA_SMOKE_FAIL_START").is_none(),
+            "failure requested by PICA_SMOKE_FAIL_START"
+        );
         let gpu = Gpu::new(window.clone())?;
         let renderer = ImageRenderer::new(&gpu.device, gpu.format);
         let egui_renderer = EguiRenderer::new(&gpu.device, gpu.format, RendererOptions::default());
@@ -1401,15 +1414,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                tracing::error!(%error, "could not create window");
+                self.start_failure =
+                    Some(anyhow::Error::new(error).context("could not create the window"));
                 event_loop.exit();
                 return;
             }
         };
 
         if let Err(error) = self.init_gpu(window) {
-            tracing::error!(%error, "GPU initialisation failed");
-            eprintln!("Pica could not start: {error:#}");
+            self.start_failure = Some(error.context("could not set up graphics"));
             event_loop.exit();
         }
     }
