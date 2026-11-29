@@ -30,7 +30,8 @@ never rewritten. It contains no code or assets from Picasa.
 * **Correct colour and geometry.** Embedded ICC profiles (such as Display P3) are converted
   to sRGB, adjustments run in linear light, and all eight EXIF orientations are honoured.
 * **Non-destructive edits.** Exposure, contrast and rotation are saved next to the photo in
-  `photo.jpg.sidecar.json`, written atomically. Your photo is never modified.
+  `photo.jpg.sidecar.json`, written atomically, with undo and redo. Your photo is never
+  modified.
 * **Export.** `Cmd`/`Ctrl` + `E` writes `photo-edited.jpg` (JPEG and HEIC sources) or
   `.png` beside the original with the edits applied, keeping EXIF data for the former.
   Nothing is overwritten.
@@ -94,6 +95,7 @@ videos are not shown, and only the system photo library can be opened.
 | `[` / `]` | exposure −/+ (0.1 EV) |
 | `,` / `.` | contrast −/+ |
 | `0` | reset all adjustments |
+| `Cmd`/`Ctrl` + `Z` | undo (add `Shift` to redo) |
 | `Cmd`/`Ctrl` + `O` | open a folder (add `Shift` for a single photo) |
 | `Cmd` + `L` | open Apple Photos (macOS) |
 | `Cmd`/`Ctrl` + `E` | export an edited copy |

@@ -9,10 +9,21 @@
 //! read-after-write window behind one interface, so the app only has to say
 //! "open this image" / "the user edited" / "time passed".
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::sidecar::{self, EditStack, FailureWaker, SidecarWriter, WriteFailure};
+
+/// Steps kept per image; far more than anyone takes back.
+const MAX_STEPS: usize = 200;
+
+/// What one image's adjustments were before and after each step (ADR-0022).
+#[derive(Default)]
+struct History {
+    undo: Vec<EditStack>,
+    redo: Vec<EditStack>,
+}
 
 /// One image's editable state plus the machinery that persists it.
 pub struct EditSession {
@@ -22,6 +33,8 @@ pub struct EditSession {
     dirty: bool,
     last_change: Option<Instant>,
     debounce: Duration,
+    /// Kept for as long as the session, so returning to an image can still undo.
+    histories: HashMap<PathBuf, History>,
 }
 
 impl EditSession {
@@ -41,6 +54,7 @@ impl EditSession {
             dirty: false,
             last_change: None,
             debounce,
+            histories: HashMap::new(),
         }
     }
 
@@ -82,6 +96,63 @@ impl EditSession {
         self.stack.normalize();
         self.dirty = true;
         self.last_change = Some(now);
+    }
+
+    /// Starts an undo step: `before` is the stack as it was before the change
+    /// now being made. Call it once per thing the person did, not for every
+    /// value a drag passes through.
+    pub fn remember(&mut self, before: EditStack) {
+        let Some(image) = &self.image else {
+            return;
+        };
+        let history = self.histories.entry(image.clone()).or_default();
+        history.redo.clear();
+        if history
+            .undo
+            .last()
+            .is_some_and(|last| last.same_adjustments(&before))
+        {
+            return;
+        }
+        history.undo.push(before);
+        if history.undo.len() > MAX_STEPS {
+            history.undo.remove(0);
+        }
+    }
+
+    /// Takes back the latest step. Returns whether anything changed.
+    pub fn undo(&mut self) -> bool {
+        self.travel(|history| (&mut history.undo, &mut history.redo))
+    }
+
+    /// Repeats the step last taken back. Returns whether anything changed.
+    pub fn redo(&mut self) -> bool {
+        self.travel(|history| (&mut history.redo, &mut history.undo))
+    }
+
+    /// Moves to the nearest stack in one list that differs from the present one,
+    /// leaving the present one on the other.
+    fn travel(
+        &mut self,
+        lists: impl Fn(&mut History) -> (&mut Vec<EditStack>, &mut Vec<EditStack>),
+    ) -> bool {
+        let Some(history) = self
+            .image
+            .as_ref()
+            .and_then(|image| self.histories.get_mut(image))
+        else {
+            return false;
+        };
+        let (from, to) = lists(history);
+        // A step that ended where it began is passed over.
+        while let Some(stack) = from.pop() {
+            if !stack.same_adjustments(&self.stack) {
+                to.push(std::mem::replace(&mut self.stack, stack));
+                self.mark_edited();
+                return true;
+            }
+        }
+        false
     }
 
     /// When the pending edit becomes due, if any.
@@ -395,5 +466,72 @@ mod tests {
 
         assert_eq!(session.image(), None);
         assert!(sidecar_path(&image).exists(), "written before returning");
+    }
+
+    /// A change the way the app makes one.
+    fn expose(session: &mut EditSession, value: f32) {
+        let before = session.stack().clone();
+        session.stack_mut().exposure_ev = value;
+        session.remember(before);
+        session.mark_edited();
+    }
+
+    #[test]
+    fn undo_and_redo_walk_the_steps_and_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("a.jpg");
+        let mut session = EditSession::new(Duration::from_secs(60));
+        session.open(Some(image.clone()));
+        expose(&mut session, 1.0);
+        expose(&mut session, 2.0);
+
+        assert!(session.undo());
+        assert_eq!(session.stack().exposure_ev, 1.0);
+        assert!(session.undo());
+        assert_eq!(session.stack().exposure_ev, 0.0);
+        assert!(!session.undo());
+        assert!(session.redo());
+        assert_eq!(session.stack().exposure_ev, 1.0);
+        session.close();
+        assert_eq!(sidecar::load(&image).unwrap().unwrap().exposure_ev, 1.0);
+    }
+
+    #[test]
+    fn a_new_step_forgets_what_was_undone() {
+        let mut session = EditSession::new(Duration::from_secs(60));
+        let dir = tempfile::tempdir().unwrap();
+        session.open(Some(dir.path().join("a.jpg")));
+        expose(&mut session, 1.0);
+        session.undo();
+        expose(&mut session, 3.0);
+        assert!(!session.redo());
+        assert!(session.undo());
+        assert_eq!(session.stack().exposure_ev, 0.0);
+    }
+
+    #[test]
+    fn each_image_keeps_its_own_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = EditSession::new(Duration::from_secs(60));
+        session.open(Some(dir.path().join("a.jpg")));
+        expose(&mut session, 1.0);
+        session.open(Some(dir.path().join("b.jpg")));
+        assert!(!session.undo(), "nothing was done to this one");
+        session.open(Some(dir.path().join("a.jpg")));
+        assert!(session.undo());
+        assert_eq!(session.stack().exposure_ev, 0.0);
+    }
+
+    #[test]
+    fn a_step_that_changed_nothing_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = EditSession::new(Duration::from_secs(60));
+        session.open(Some(dir.path().join("a.jpg")));
+        expose(&mut session, 1.0);
+        // A drag that went nowhere.
+        let before = session.stack().clone();
+        session.remember(before);
+        assert!(session.undo());
+        assert_eq!(session.stack().exposure_ev, 0.0);
     }
 }

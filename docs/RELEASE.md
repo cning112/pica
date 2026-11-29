@@ -31,7 +31,7 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | E1 | trust that Pica never damages a file it did not create | 1.0 | pass | damaged sidecars and photo libraries refused |
 | E2 | export an edited copy | 1.0 | pass | run as a command; the button not yet clicked |
 | E3 | crop | decide | missing | everything but the handles exists |
-| E4 | undo an adjustment | 1.0 | missing | "reset" only |
+| E4 | undo an adjustment | 1.0 | pass | run as commands; keys not pressed by hand |
 | **When something goes wrong** | | | | |
 | F1 | see which photo failed, on that photo and nowhere else | 1.0 | pass | |
 | F2 | find out why Pica did not start or crashed | 1.0 | pass | log file and failed-start exit tried; the dialog not yet seen |

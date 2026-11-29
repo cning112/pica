@@ -163,6 +163,8 @@ pub struct PicaApp {
 
     cursor: Option<Pos2>,
     modifiers: ModifiersState,
+    /// The command running now comes from a key being held down.
+    key_repeating: bool,
     last_click: Option<(Instant, Pos2)>,
     status: Option<Status>,
     last_decode_ms: Option<f32>,
@@ -253,6 +255,7 @@ impl PicaApp {
             library_edits: platform::library_edits_dir(),
             cursor: None,
             modifiers: ModifiersState::empty(),
+            key_repeating: false,
             last_click: None,
             status: None,
             last_decode_ms: None,
@@ -1304,7 +1307,7 @@ impl PicaApp {
         let mut rotated = 0;
         let mut export = false;
         let mut open = None;
-        let mut file_action = None;
+        let mut action = None;
         let is_file = self
             .gallery
             .current()
@@ -1452,6 +1455,9 @@ impl PicaApp {
 
         // Exposure / contrast / rotation controls.
         let show_adjust = show_chrome && !empty && !failed;
+        let before = self.edit_session.stack().clone();
+        // Whether this frame's change starts a new undo step.
+        let mut step = false;
         if show_adjust {
             egui::Area::new(area_id("pica-adjust"))
                 .fade_in(false)
@@ -1466,34 +1472,40 @@ impl PicaApp {
                             ui.spacing_mut().slider_width = 130.0;
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Exposure").size(12.0));
-                                edited |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut self.edit_session.stack_mut().exposure_ev,
-                                            -4.0..=4.0,
-                                        )
-                                        .fixed_decimals(2),
+                                let slider = ui.add(
+                                    egui::Slider::new(
+                                        &mut self.edit_session.stack_mut().exposure_ev,
+                                        -4.0..=4.0,
                                     )
-                                    .changed();
+                                    .fixed_decimals(2),
+                                );
+                                edited |= slider.changed();
+                                // One step per drag, click or typed value.
+                                step |= slider.drag_started()
+                                    || (slider.changed() && !slider.dragged());
                                 if ui.small_button("0").on_hover_text("Reset").clicked() {
                                     self.edit_session.stack_mut().exposure_ev = 0.0;
                                     edited = true;
+                                    step = true;
                                 }
                             });
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Contrast").size(12.0));
-                                edited |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut self.edit_session.stack_mut().contrast,
-                                            0.2..=3.0,
-                                        )
-                                        .fixed_decimals(2),
+                                let slider = ui.add(
+                                    egui::Slider::new(
+                                        &mut self.edit_session.stack_mut().contrast,
+                                        0.2..=3.0,
                                     )
-                                    .changed();
+                                    .fixed_decimals(2),
+                                );
+                                edited |= slider.changed();
+                                // One step per drag, click or typed value.
+                                step |= slider.drag_started()
+                                    || (slider.changed() && !slider.dragged());
                                 if ui.small_button("0").on_hover_text("Reset").clicked() {
                                     self.edit_session.stack_mut().contrast = 1.0;
                                     edited = true;
+                                    step = true;
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -1506,24 +1518,38 @@ impl PicaApp {
                                 if ui.button("Reset all").clicked() {
                                     *self.edit_session.stack_mut() = EditStack::default();
                                     edited = true;
+                                    step = true;
                                 }
                                 export = ui
                                     .button("Export")
                                     .on_hover_text("Save an edited copy (Cmd/Ctrl+E)")
                                     .clicked();
                             });
-                            if is_file {
-                                ui.horizontal(|ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Undo").clicked() {
+                                    action = Some(Command::Undo);
+                                }
+                                if ui.button("Redo").clicked() {
+                                    action = Some(Command::Redo);
+                                }
+                                if is_file {
                                     if ui.button("Show file").clicked() {
-                                        file_action = Some(Command::Reveal);
+                                        action = Some(Command::Reveal);
                                     }
-                                    if ui.button("Move to Trash").clicked() {
-                                        file_action = Some(Command::Trash);
+                                    if ui
+                                        .button("Trash")
+                                        .on_hover_text("Move to the Trash")
+                                        .clicked()
+                                    {
+                                        action = Some(Command::Trash);
                                     }
-                                });
-                            }
+                                }
+                            });
                         });
                 });
+        }
+        if step {
+            self.edit_session.remember(before);
         }
 
         if self.chrome.help {
@@ -1580,7 +1606,7 @@ impl PicaApp {
         if export {
             self.start_export();
         }
-        if let Some(command) = file_action {
+        if let Some(command) = action {
             self.run(command);
         }
         if let Some(command) = open {
@@ -1620,6 +1646,8 @@ impl PicaApp {
                 | Command::ContrastUp
                 | Command::ContrastDown
                 | Command::ResetEdits
+                | Command::Undo
+                | Command::Redo
         ) {
             // Show the values being changed.
             self.chrome.poke(Instant::now());
@@ -1661,6 +1689,8 @@ impl PicaApp {
                     self.request_redraw();
                 }
             }
+            Command::Undo => self.travel_history(EditSession::undo),
+            Command::Redo => self.travel_history(EditSession::redo),
             Command::RotateRight => self.rotate(1),
             Command::RotateLeft => self.rotate(-1),
             Command::ExposureUp => self.adjust(|edits| {
@@ -1739,7 +1769,23 @@ impl PicaApp {
         if self.gallery.is_empty() {
             return;
         }
+        let before = self.edit_session.stack().clone();
         change(self.edit_session.stack_mut());
+        // A held key is one step, however far it goes.
+        if !self.key_repeating {
+            self.edit_session.remember(before);
+        }
+        self.mark_edited();
+    }
+
+    fn travel_history(&mut self, travel: fn(&mut EditSession) -> bool) {
+        let rotation = self.edit_session.stack().normalized_rotation();
+        if !travel(&mut self.edit_session) {
+            return;
+        }
+        if self.edit_session.stack().normalized_rotation() != rotation {
+            self.view.reset();
+        }
         self.mark_edited();
     }
 
@@ -1988,7 +2034,9 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                 if event.state == ElementState::Pressed {
                     if let Some(command) = command_for(&event.logical_key, self.modifiers) {
                         if !event.repeat || command.repeats() {
+                            self.key_repeating = event.repeat;
                             self.run(command);
+                            self.key_repeating = false;
                         }
                     }
                 }
@@ -2180,6 +2228,7 @@ fn shortcuts(has_library: bool) -> Vec<(String, &'static str)> {
         ("R  Shift+R".to_string(), "rotate right, left"),
         ("[ ]  , .".to_string(), "exposure, contrast"),
         ("0".to_string(), "reset adjustments"),
+        (format!("{command}+Z"), "undo (with Shift: redo)"),
         (
             format!("{command}+O"),
             "open a folder (with Shift: a photo)",
@@ -2192,7 +2241,7 @@ fn shortcuts(has_library: bool) -> Vec<(String, &'static str)> {
         ("Esc".to_string(), "close, leave full screen, quit"),
     ];
     if has_library {
-        list.insert(9, (format!("{command}+L"), "open Apple Photos"));
+        list.insert(10, (format!("{command}+L"), "open Apple Photos"));
     }
     list
 }

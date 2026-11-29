@@ -109,6 +109,7 @@ fn print_help() {
          R / Shift+R             rotate right / left\n  \
          [ ] and , .             exposure and contrast\n  \
          0                       reset adjustments\n  \
+         Cmd/Ctrl+Z              undo (add Shift: redo)\n  \
          Cmd/Ctrl+O              open a folder (add Shift: a photo)\n  \
          Cmd+L                   open Apple Photos\n  \
          Cmd/Ctrl+E              export an edited copy\n  \

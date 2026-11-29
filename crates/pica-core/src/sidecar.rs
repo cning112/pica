@@ -122,6 +122,14 @@ impl EditStack {
             && (self.contrast - 1.0).abs() < 1e-4
     }
 
+    /// Whether two stacks render the same, whenever each was saved.
+    pub fn same_adjustments(&self, other: &Self) -> bool {
+        self.normalized_rotation() == other.normalized_rotation()
+            && self.crop == other.crop
+            && self.exposure_ev == other.exposure_ev
+            && self.contrast == other.contrast
+    }
+
     pub fn normalized_rotation(&self) -> i32 {
         self.rotation_quarters.rem_euclid(4)
     }

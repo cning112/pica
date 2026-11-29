@@ -19,6 +19,8 @@ pub enum Command {
     ContrastUp,
     ContrastDown,
     ResetEdits,
+    Undo,
+    Redo,
     Export,
     OpenFolder,
     OpenPhoto,
@@ -53,6 +55,8 @@ impl Command {
             ContrastUp,
             ContrastDown,
             ResetEdits,
+            Undo,
+            Redo,
             Export,
             OpenFolder,
             OpenPhoto,
@@ -118,6 +122,9 @@ pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
                     "o" if shift => Some(Command::OpenPhoto),
                     "o" => Some(Command::OpenFolder),
                     "l" => Some(Command::OpenLibrary),
+                    "z" if shift => Some(Command::Redo),
+                    "z" => Some(Command::Undo),
+                    "y" if modifiers.control_key() => Some(Command::Redo),
                     "r" => Some(Command::Reveal),
                     _ => None,
                 };
@@ -169,6 +176,17 @@ mod tests {
         assert_eq!(character("r", ModifiersState::SUPER), Some(Command::Reveal));
         assert_eq!(character("e", ModifiersState::SUPER), Some(Command::Export));
         assert_eq!(character("e", ModifiersState::empty()), None);
+    }
+
+    #[test]
+    fn undo_and_redo_use_the_usual_chords() {
+        assert_eq!(character("z", ModifiersState::SUPER), Some(Command::Undo));
+        assert_eq!(
+            character("Z", ModifiersState::SUPER | ModifiersState::SHIFT),
+            Some(Command::Redo)
+        );
+        assert_eq!(character("y", ModifiersState::CONTROL), Some(Command::Redo));
+        assert_eq!(character("z", ModifiersState::empty()), None);
     }
 
     #[test]
