@@ -41,9 +41,13 @@ pub fn sources() -> DecoderRegistry {
 pub fn decoders() -> DecoderRegistry {
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut registry = DecoderRegistry::new_default();
-    // HEIC comes from the system decoder (ADR-0017).
+    // HEIC comes from the system decoder (ADR-0017), which is also faster at
+    // screen-size JPEG (ADR-0027).
     #[cfg(target_os = "macos")]
-    registry.register(Box::new(pica_apple::ImageIoFormat));
+    {
+        registry.register(Box::new(pica_apple::ImageIoFormat));
+        registry.prefer(Box::new(pica_apple::SystemJpegFormat));
+    }
     registry
 }
 

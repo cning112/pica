@@ -149,6 +149,12 @@ impl DecoderRegistry {
         self.decoders.push(decoder);
     }
 
+    /// Registers a decoder ahead of those already there, to take over the
+    /// extensions it supports.
+    pub fn prefer(&mut self, decoder: Box<dyn FormatDecoder>) {
+        self.decoders.insert(0, decoder);
+    }
+
     pub fn set_library(&mut self, library: Arc<dyn PhotoLibrary>) {
         self.library = Some(library);
     }

@@ -2131,6 +2131,7 @@ name = "pica-apple"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
+ "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -2140,6 +2141,7 @@ dependencies = [
  "objc2-photos",
  "pica-core",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

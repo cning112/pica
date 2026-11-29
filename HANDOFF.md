@@ -68,6 +68,15 @@ is ready (excludes presentation, because the screen was locked for part of the w
 With the screen unlocked, launch to sharp for the camera JPEG went from about 367 ms to
 261 ms when decoding moved ahead of window creation. Picasa was not benchmarked.
 
+Later, in a release build on the same machine, an automatic key repeat of 30 steps/s over
+24 files, three runs each, counting steps already showing a screen-size picture when the
+next step came:
+
+| | `jpeg-decoder` | ImageIO (ADR-0027) |
+|---|---|---|
+| camera JPEG | 12–14 of 22 | 22 of 22 |
+| Display P3 | 3–10 of 22 | 22 of 22 |
+
 ## Commands
 
 ```bash
@@ -142,9 +151,8 @@ journey it describes. Notes for what is left:
 
 * **A real window on Windows.** CI runs the tests there but nothing has shown a window.
 * **Signing and notarisation** need an Apple developer certificate.
-* **Held-key speed for Display P3 photos** (typical of iPhones): a screen-size decode
-  still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
-  records the trade-off).
+* **Held-key speed on Linux and Windows** is unmeasured and still uses `jpeg-decoder`;
+  libjpeg-turbo is the candidate (ADR-0005 records the trade-off).
 * **Crop handles.** Data model, shader, sizing and export already support crop.
 * **GPU out of memory** is reported but not recovered from: the photo stays blank until
   another is shown. (Device loss is handled, ADR-0024.)

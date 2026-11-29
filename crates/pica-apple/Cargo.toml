@@ -10,6 +10,7 @@ repository.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 pica-core = { path = "../pica-core" }
 block2 = "0.6"
+tracing = "0.1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSGraphicsContext", "NSImage", "NSImageRep", "NSResponder", "objc2-core-graphics"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSBundle", "NSNotification", "NSURL", "NSData", "NSDate", "NSDateFormatter", "NSDictionary", "NSError", "NSFormatter", "NSObject", "NSSortDescriptor", "NSString"] }
@@ -20,3 +21,4 @@ objc2-image-io = { version = "0.3.2", default-features = false, features = ["std
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

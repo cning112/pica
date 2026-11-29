@@ -34,7 +34,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | GPU | `wgpu` 30, WGSL |
 | Overlay UI | `egui` 0.37 + `egui-wgpu` + `egui-winit` |
 | JPEG | `jpeg-decoder` 0.3 (DCT shrink-on-load: 1/8, 1/4, 1/2, 1) |
-| HEIC (macOS) | ImageIO through `objc2` bindings, in `pica-apple` |
+| HEIC and screen-size JPEG (macOS) | ImageIO through `objc2` bindings, in `pica-apple` ([ADR-0027](docs/adr/0027-macos-decodes-jpeg-for-the-screen-with-imageio.md)) |
 | Other raster formats | `image` 0.25, averaged down ([ADR-0008](docs/adr/0008-raster-formats-through-the-image-crate.md)) |
 | EXIF | `kamadak-exif` + a small TIFF walker for IFD1 thumbnails |
 | Colour | `qcms` 0.3 |
@@ -69,6 +69,7 @@ crates/
     src/protect.rs           where writing is refused
   pica-apple/                macOS frameworks behind safe interfaces
     src/imageio.rs           HEIC through ImageIO
+    src/jpeg.rs              screen-size JPEG through ImageIO
     src/bitmap.rs            CGImage → sRGB RGBA8
     src/photos.rs            the system photo library through PhotoKit
     src/open_events.rs       files opened from Finder
@@ -369,8 +370,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   `FormatDecoder` registry is where they would be added.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
-* **Remaining perf work:** Display P3 photos still miss the sharp target when an arrow
-  key is held; a thumbnail cache.
+* **Remaining perf work:** held-key stepping on Linux and Windows; a thumbnail cache.
 
 ---
 
