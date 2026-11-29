@@ -35,7 +35,6 @@ What works:
 
 Not built yet: crop drag handles, export baker, SQLite index, filesystem watcher,
 virtual thumbnail grid, thumbnail pack store, HEIC/RAW decoders, Display P3 output.
-`rusqlite`/`notify` are already in `Cargo.toml`, unused.
 
 ## Recently fixed (architecture review)
 

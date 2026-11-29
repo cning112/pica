@@ -36,7 +36,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | EXIF | `kamadak-exif` + a small TIFF walker for IFD1 thumbnails |
 | Colour | `qcms` 0.3 |
 | Sidecars | `serde` + `serde_json` |
-| Phase 3 index | `rusqlite` (WAL), `notify` — dependencies already present |
+| Phase 3 index (planned) | `rusqlite` (WAL), `notify` |
 
 `wgpu`/`winit`/`egui` were pinned to a mutually compatible set (`wgpu 30`, `winit 0.30.13`,
 `egui-wgpu 0.37` depends on both). Do not bump one without checking the others.
@@ -228,8 +228,8 @@ surface today.
 The design is fixed: one process, one writer thread, `mpsc` mutations,
 `journal_mode=WAL`, `synchronous=NORMAL`; `notify` events for latency plus a throttled
 `(mtime_ns, size)` sweep for dropped events. The current gallery is an in-memory list so
-Phase 1 has no database dependency at runtime. `rusqlite` and `notify` are already
-declared for the next phase.
+Phase 1 has no database dependency; `rusqlite` and `notify` will be added with the
+index.
 
 ### 5.5 Chunked thumbnail store (Phase 3b — not yet built)
 
