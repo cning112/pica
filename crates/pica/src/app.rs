@@ -130,6 +130,8 @@ pub struct PicaApp {
     screenshot_taken: bool,
     frames_rendered: u32,
     retry_render_at: Option<Instant>,
+    /// When egui wants to draw again, for tooltips and the like.
+    ui_repaint_at: Option<Instant>,
     resize_settle_at: Option<Instant>,
     /// The current image's fit specification as of the last prefetch plan, so an
     /// edit re-plans only when it changes how many pixels the view needs.
@@ -214,6 +216,7 @@ impl PicaApp {
             screenshot_taken: false,
             frames_rendered: 0,
             retry_render_at: None,
+            ui_repaint_at: None,
             resize_settle_at: None,
             planned_fit: None,
             expected_viewport: (1, 1),
@@ -717,6 +720,7 @@ impl PicaApp {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.reconfigure();
                 }
+                self.retry_render_at = Some(Instant::now() + Duration::from_millis(16));
                 None
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
@@ -725,12 +729,17 @@ impl PicaApp {
                 self.retry_render_at = Some(Instant::now() + Duration::from_millis(500));
                 None
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Validation => None,
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                self.retry_render_at = Some(Instant::now() + Duration::from_millis(100));
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Validation => None,
         }
     }
 
     fn render(&mut self) {
         self.frames_rendered = self.frames_rendered.saturating_add(1);
+        tracing::trace!(frame = self.frames_rendered, "render");
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -747,6 +756,11 @@ impl PicaApp {
         let ctx = self.egui_ctx.clone();
         let mut full_output = ctx.run_pass(raw_input, |ctx| self.draw_ui(ctx));
         let paint_jobs = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        // "Never" is a duration too long to add to the clock.
+        self.ui_repaint_at = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|viewport| Instant::now().checked_add(viewport.repaint_delay));
 
         let Some(gpu) = self.gpu.as_ref() else {
             full_output.textures_delta.clear();
@@ -1429,7 +1443,9 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         if let Some(state) = self.egui_state.as_mut() {
             let response = state.on_window_event(&window, &event);
             consumed = response.consumed;
-            if response.repaint {
+            // egui asks for a repaint in answer to a redraw too; honouring
+            // that would draw continuously.
+            if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
                 window.request_redraw();
             }
         }
@@ -1644,6 +1660,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         if let Some(deadline) = self.retry_render_at {
             if now >= deadline {
                 self.retry_render_at = None;
+                self.request_redraw();
+            } else {
+                wake_at(deadline);
+            }
+        }
+
+        if let Some(deadline) = self.ui_repaint_at {
+            if now >= deadline {
+                self.ui_repaint_at = None;
                 self.request_redraw();
             } else {
                 wake_at(deadline);

@@ -22,10 +22,11 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | B4 | see a photo's date, camera and size | decide | missing | |
 | B5 | browse thumbnails | decide | missing | |
 | **View** | | | | |
-| V1 | see the photo without panels over it | 1.0 | fail | panels and developer readouts are permanent |
-| V2 | use full screen, and leave it with Esc | 1.0 | fail | Esc quits; macOS takes F11 |
+| V1 | see the photo without panels over it | 1.0 | pass | controls hide when the pointer rests |
+| V2 | use full screen, and leave it with Esc | 1.0 | pass | run as commands; keys not pressed by hand |
 | V3 | resize and maximise the window | 1.0 | unverified | likely impossible to resize on Windows and Linux |
 | V4 | see very large photos at 1:1 | 1.0 | fail | downscaled above 8192 px |
+| V5 | leave Pica open without it draining the battery | 1.0 | pass | draws only when something changes |
 | **Edit and export** | | | | |
 | E1 | trust that Pica never damages a file it did not create | 1.0 | pass | damaged sidecars and photo libraries refused |
 | E2 | export an edited copy | 1.0 | pass | run as a command; the button not yet clicked |
