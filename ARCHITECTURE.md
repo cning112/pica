@@ -92,6 +92,10 @@ flowchart LR
     SW -->|tmp → fsync → rename| FS
 ```
 
+At launch the decode service starts and the first plan is submitted before the window is
+created, for its expected size
+([ADR-0007](docs/adr/0007-decode-before-the-window-exists.md)).
+
 A navigation step performs, in order:
 
 1. cancel every decode whose file is outside the new window;
@@ -123,8 +127,8 @@ Three tiers (`DecodeLevel`):
   worker pool (available parallelism clamped to 2–6).
 * Every `DecodeTask` carries `Arc<AtomicBool>`; `cancel_except(&window_ids)` flips every
   token outside the new window.
-* A submission that a queued or running request for the same `(file, level)` already
-  **satisfies** is coalesced: the work is not restarted. Anything else (a larger window, a
+* A submission that a request for the same `(file, level)` already **satisfies** (queued,
+  running, or finished but not yet collected) is coalesced: the work is not restarted. Anything else (a larger window, a
   rotation or crop) replaces and cancels the old request. This is what lets the
   prefetcher re-plan on every step without throwing away a 100 ms screen-fit decode.
 * Workers check the token before decoding, after decoding, and between row chunks of the

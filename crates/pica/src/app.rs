@@ -29,6 +29,8 @@ const SIDECAR_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_TTL: Duration = Duration::from_secs(6);
 /// Re-plan prefetch this long after the last resize event.
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+/// Size of a new window, in logical pixels.
+const DEFAULT_WINDOW: LogicalSize<f64> = LogicalSize::new(1280.0, 860.0);
 
 const ACCENT: Color32 = Color32::from_rgb(242, 185, 92);
 const MUTED: Color32 = Color32::from_rgb(150, 150, 160);
@@ -112,6 +114,8 @@ pub struct PicaApp {
     /// The current image's fit specification as of the last prefetch plan, so an
     /// edit re-plans only when it changes how many pixels the view needs.
     planned_fit: Option<(u64, FitSpec)>,
+    /// Physical size assumed for the window until the surface exists.
+    expected_viewport: (u32, u32),
 }
 
 impl PicaApp {
@@ -175,6 +179,22 @@ impl PicaApp {
             retry_render_at: None,
             resize_settle_at: None,
             planned_fit: None,
+            expected_viewport: (1, 1),
+        }
+    }
+
+    /// Starts decoding the first image before the window exists, which is the
+    /// slow part of launch (ADR-0007).
+    fn start_decoding(&mut self, scale_factor: f64) {
+        let proxy = self.proxy.clone();
+        let wake = Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::DecodeReady);
+        });
+        self.decode = Some(DecodeService::new(self.registry.clone(), None, wake));
+        self.expected_viewport = DEFAULT_WINDOW.to_physical::<u32>(scale_factor).into();
+        if !self.gallery.is_empty() {
+            self.load_edits_for_current();
+            self.request_prefetch();
         }
     }
 
@@ -191,12 +211,6 @@ impl PicaApp {
             None,
         );
 
-        let proxy = self.proxy.clone();
-        let wake = Arc::new(move || {
-            let _ = proxy.send_event(UserEvent::DecodeReady);
-        });
-        let decode = DecodeService::new(self.registry.clone(), None, wake);
-
         if self.smoke_deadline.is_some() {
             // Headless verification still needs a visible drawable; make the
             // throwaway smoke window unmissable and focused.
@@ -208,11 +222,10 @@ impl PicaApp {
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
         self.egui_renderer = Some(egui_renderer);
-        self.decode = Some(decode);
 
         if !self.gallery.is_empty() {
-            self.load_edits_for_current();
             self.ensure_display();
+            // The surface may differ from the size the first plan assumed.
             self.request_prefetch();
         }
         window.request_redraw();
@@ -400,8 +413,8 @@ impl PicaApp {
             .path_at(file_id)
             .map(|path| self.edit_session.stack_for(path))
             .unwrap_or_default();
-        let (width, height) = self.gpu.as_ref().map(Gpu::screen_size).unwrap_or((1, 1));
-        FitSpec::new(width, height, &edits)
+        let viewport = self.viewport();
+        FitSpec::new(viewport.width() as u32, viewport.height() as u32, &edits)
     }
 
     /// Full resolution is only worth decoding once the user zooms past fit.
@@ -429,6 +442,10 @@ impl PicaApp {
     }
 
     fn drain_decode_results(&mut self) {
+        // Results that arrive before the renderer exists stay queued.
+        if self.renderer.is_none() {
+            return;
+        }
         let events = self
             .decode
             .as_ref()
@@ -557,7 +574,12 @@ impl PicaApp {
     }
 
     fn viewport(&self) -> Rect {
-        let (width, height) = self.gpu.as_ref().map(Gpu::screen_size).unwrap_or((1, 1));
+        // Before the surface exists, plan for the window we are about to open.
+        let (width, height) = self
+            .gpu
+            .as_ref()
+            .map(Gpu::screen_size)
+            .unwrap_or(self.expected_viewport);
         Rect::from_min_size(Pos2::ZERO, Vec2::new(width as f32, height as f32))
     }
 
@@ -1162,8 +1184,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             .with_decorations(false)
             .with_resizable(true)
             .with_theme(Some(winit::window::Theme::Dark))
-            .with_inner_size(LogicalSize::new(1280.0, 860.0))
+            .with_inner_size(DEFAULT_WINDOW)
             .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+
+        // If no monitor is reported, assume a dense one: asking for too many
+        // pixels costs less than decoding twice.
+        let scale_factor = event_loop
+            .primary_monitor()
+            .map_or(2.0, |monitor| monitor.scale_factor());
+        self.start_decoding(scale_factor);
 
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
