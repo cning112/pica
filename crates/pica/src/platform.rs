@@ -20,9 +20,14 @@ pub fn listen_for_opens(open: impl Fn(PathBuf) + 'static) -> impl Sized {
     })
 }
 
-/// Elsewhere a file to open arrives as an argument.
+/// Elsewhere a file to open arrives as an argument, so nothing listens.
 #[cfg(not(target_os = "macos"))]
-pub fn listen_for_opens(_open: impl Fn(PathBuf) + 'static) {}
+pub fn listen_for_opens(_open: impl Fn(PathBuf) + 'static) -> NotListening {
+    NotListening
+}
+
+#[cfg(not(target_os = "macos"))]
+pub struct NotListening;
 
 /// Everything Pica can show here: its formats and the system photo library.
 pub fn sources() -> DecoderRegistry {
