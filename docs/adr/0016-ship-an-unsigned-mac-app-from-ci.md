@@ -4,7 +4,7 @@ status: accepted
 
 # CI builds a macOS app bundle, unsigned until there is a certificate
 
-Using Pica required a Rust toolchain. `scripts/bundle-macos.sh` assembles `Pica.app` from a release build, signed ad hoc so it runs, and CI attaches it, zipped, to every run on macOS. The bundle declares no document types: `winit` 0.30 delivers no open-file event, so "Open With" would start Pica with nothing in it. Nothing is published as a release automatically.
+Using Pica required a Rust toolchain. `scripts/bundle-macos.sh` assembles `Pica.app` from a release build, signed ad hoc so it runs, and CI attaches it, zipped, to every run on macOS. The bundle at first declared no document types, because `winit` 0.30 delivers no open-file event (see ADR-0025). Nothing is published as a release automatically.
 
 ## Considered options
 
