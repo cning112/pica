@@ -88,7 +88,6 @@ impl Gallery {
     }
 
     /// Shows a photo library, given oldest first, starting at the newest.
-    #[cfg_attr(not(test), allow(dead_code))] // Called once a library can be opened.
     pub fn show_library(&mut self, items: Vec<LibraryItem>) {
         let newest = items.len().saturating_sub(1);
         self.replace(items.into_iter().map(Photo::Library), newest);

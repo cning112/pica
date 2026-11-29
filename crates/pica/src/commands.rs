@@ -22,6 +22,7 @@ pub enum Command {
     Export,
     OpenFolder,
     OpenPhoto,
+    OpenLibrary,
     ToggleFullscreen,
     ToggleHelp,
     Escape,
@@ -53,6 +54,7 @@ impl Command {
             Export,
             OpenFolder,
             OpenPhoto,
+            OpenLibrary,
             ToggleFullscreen,
             ToggleHelp,
             Escape,
@@ -72,6 +74,7 @@ impl Command {
             Self::Export
                 | Self::OpenFolder
                 | Self::OpenPhoto
+                | Self::OpenLibrary
                 | Self::ToggleFullscreen
                 | Self::ToggleHelp
                 | Self::Escape
@@ -105,6 +108,7 @@ pub fn command_for(key: &Key, modifiers: ModifiersState) -> Option<Command> {
                     "e" => Some(Command::Export),
                     "o" if shift => Some(Command::OpenPhoto),
                     "o" => Some(Command::OpenFolder),
+                    "l" => Some(Command::OpenLibrary),
                     _ => None,
                 };
             }

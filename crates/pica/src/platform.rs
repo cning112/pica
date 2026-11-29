@@ -2,8 +2,20 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pica_core::DecoderRegistry;
+
+use crate::folder_library::FolderLibrary;
+
+/// Everything Pica can show here: its formats and the system photo library.
+pub fn sources() -> DecoderRegistry {
+    let mut registry = decoders();
+    if let Some(folder) = std::env::var_os("PICA_FAKE_LIBRARY") {
+        registry.set_library(Arc::new(FolderLibrary::new(folder.into(), decoders())));
+    }
+    registry
+}
 
 /// Every format Pica can show here.
 pub fn decoders() -> DecoderRegistry {

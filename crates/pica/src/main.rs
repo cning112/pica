@@ -13,6 +13,7 @@ mod commands;
 mod diagnostics;
 mod exports;
 mod failures;
+mod folder_library;
 mod gallery;
 mod gpu;
 mod platform;
@@ -25,18 +26,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
-use app::{PicaApp, UserEvent};
+use app::{Initial, PicaApp, UserEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
 
 struct Args {
-    path: Option<PathBuf>,
+    initial: Initial,
     selftest: Option<PathBuf>,
     out: PathBuf,
 }
 
 impl Args {
     fn parse() -> Result<Self> {
-        let mut path = None;
+        let mut initial = Initial::Nothing;
         let mut selftest = None;
         let mut out = std::env::temp_dir().join("pica-selftest.png");
 
@@ -64,20 +65,26 @@ impl Args {
                     };
                     out = PathBuf::from(value);
                 }
+                "--photos" => {
+                    if initial != Initial::Nothing {
+                        bail!("--photos takes no path");
+                    }
+                    initial = Initial::Library;
+                }
                 other if other.starts_with("--") => {
                     bail!("unknown option {other}; try --help");
                 }
                 _ => {
-                    if path.is_some() {
+                    if initial != Initial::Nothing {
                         bail!("only one path can be opened at a time");
                     }
-                    path = Some(PathBuf::from(arg));
+                    initial = Initial::Path(PathBuf::from(arg));
                 }
             }
         }
 
         Ok(Self {
-            path,
+            initial,
             selftest,
             out,
         })
@@ -89,6 +96,7 @@ fn print_help() {
         "Pica — fast, colour-managed photo viewer\n\n\
          USAGE:\n  \
          pica [PATH]\n  \
+         pica --photos                 open Apple Photos (macOS, from Pica.app)\n  \
          pica --selftest <IMAGE> [--out <PNG>]\n\n\
          KEYBOARD:\n  \
          ←/→ or Backspace/Space  previous / next photo\n  \
@@ -100,6 +108,7 @@ fn print_help() {
          [ ] and , .             exposure and contrast\n  \
          0                       reset adjustments\n  \
          Cmd/Ctrl+O              open a folder (add Shift: a photo)\n  \
+         Cmd+L                   open Apple Photos\n  \
          Cmd/Ctrl+E              export an edited copy\n  \
          Ctrl+Cmd+F or F11       full screen\n  \
          ?                       show shortcuts\n  \
@@ -134,7 +143,7 @@ fn main() -> ExitCode {
         };
     }
 
-    match view(args.path) {
+    match view(args.initial) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report_failed_start(&format!("{error:#}"), log.as_deref());
@@ -143,11 +152,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn view(path: Option<PathBuf>) -> Result<()> {
+fn view(initial: Initial) -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut app = PicaApp::new(proxy, path);
+    let mut app = PicaApp::new(proxy, initial);
     event_loop.run_app(&mut app)?;
     match app.take_start_failure() {
         Some(error) => Err(error),

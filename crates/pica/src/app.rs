@@ -15,7 +15,9 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use pica_core::cache::ByteLru;
 use pica_core::decode::{DecodeEvent, DecodeLevel, DecodeService, DecodeTask};
 use pica_core::formats::DecodedFrame;
-use pica_core::{DecodeTarget, DecoderRegistry, EditSession, EditStack, FitSpec, Photo};
+use pica_core::{
+    DecodeTarget, DecoderRegistry, EditSession, EditStack, FitSpec, LibraryItem, Photo,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -32,6 +34,15 @@ use crate::gpu::{Gpu, ImageRenderer, TextureCache};
 use crate::platform;
 use crate::prefetch::{self, CachedCopy};
 use crate::view::{self, ViewState};
+
+/// What to show when Pica starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Initial {
+    Nothing,
+    Path(PathBuf),
+    /// The system photo library.
+    Library,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Choice {
@@ -62,6 +73,8 @@ pub enum UserEvent {
     ExportFinished,
     /// The open dialog closed, with a choice unless it was cancelled.
     Chosen(Option<PathBuf>),
+    /// The photo library's pictures arrived, or why they could not.
+    LibraryListed(Result<Vec<LibraryItem>, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -148,6 +161,10 @@ pub struct PicaApp {
     /// Why nothing is open, shown until something is.
     empty_notice: Option<String>,
     dialog_open: bool,
+    /// A thread is listing the photo library.
+    listing_library: bool,
+    /// Open the library as soon as there is a window.
+    open_library_at_start: bool,
     /// Commands still to run in a smoke test, and when the next is due.
     script: VecDeque<Command>,
     script_due: Instant,
@@ -159,15 +176,20 @@ pub struct PicaApp {
 }
 
 impl PicaApp {
-    pub fn new(proxy: EventLoopProxy<UserEvent>, initial_path: Option<PathBuf>) -> Self {
+    pub fn new(proxy: EventLoopProxy<UserEvent>, initial: Initial) -> Self {
         let egui_ctx = egui::Context::default();
         configure_egui(&egui_ctx);
 
-        let registry = Arc::new(platform::decoders());
+        let registry = Arc::new(platform::sources());
         let mut gallery = Gallery::empty();
         let mut status = None;
         let mut empty_notice = None;
-        if let Some(path) = &initial_path {
+        let open_library_at_start = match &initial {
+            Initial::Library => true,
+            Initial::Path(path) => is_system_library(path),
+            Initial::Nothing => false,
+        };
+        if let (Initial::Path(path), false) = (&initial, open_library_at_start) {
             match gallery.load_from(path, &registry) {
                 Ok(skipped) => {
                     status = skipped.summary().map(|text| Status {
@@ -231,6 +253,8 @@ impl PicaApp {
             failures: Failures::default(),
             empty_notice,
             dialog_open: false,
+            listing_library: false,
+            open_library_at_start,
             script: smoke_script(),
             script_due: Instant::now() + SMOKE_STEP,
             chrome: Chrome::new(Instant::now()),
@@ -294,6 +318,9 @@ impl PicaApp {
             // The surface may differ from the size the first plan assumed.
             self.request_prefetch();
         }
+        if std::mem::take(&mut self.open_library_at_start) {
+            self.open_library();
+        }
         window.request_redraw();
         Ok(())
     }
@@ -325,37 +352,98 @@ impl PicaApp {
     }
 
     fn set_gallery(&mut self, path: &Path) {
+        if is_system_library(path) {
+            self.open_library();
+            return;
+        }
         self.persist_edits_now();
         match self.gallery.load_from(path, &self.registry) {
-            Ok(skipped) => {
-                self.empty_notice = None;
-                if let Some(decode) = &self.decode {
-                    decode.cancel_all();
-                }
-                self.frames.clear();
-                self.textures.clear();
-                self.failures.clear();
-                self.display = None;
-                self.view.reset();
-                self.load_edits_for_current();
-                self.ensure_display();
-                self.update_window_title();
-                self.request_prefetch();
-                let count = self.gallery.len();
-                let mut status =
-                    format!("Opened {count} photo{}.", if count == 1 { "" } else { "s" });
-                if let Some(summary) = skipped.summary() {
-                    status = format!("{status} {summary}");
-                }
-                self.set_status(status);
+            Ok(skipped) => self.show_new_photos(skipped.summary()),
+            Err(error) => self.report_open_failure(format!("{error:#}")),
+        }
+    }
+
+    /// Starts over with the photos the gallery now holds.
+    fn show_new_photos(&mut self, note: Option<String>) {
+        self.empty_notice = None;
+        if let Some(decode) = &self.decode {
+            decode.cancel_all();
+        }
+        self.frames.clear();
+        self.textures.clear();
+        self.failures.clear();
+        self.display = None;
+        self.view.reset();
+        self.load_edits_for_current();
+        self.ensure_display();
+        self.update_window_title();
+        self.request_prefetch();
+        let count = self.gallery.len();
+        let mut status = format!("Opened {count} photo{}.", if count == 1 { "" } else { "s" });
+        if let Some(note) = note {
+            status = format!("{status} {note}");
+        }
+        self.set_status(status);
+        self.request_redraw();
+    }
+
+    /// Whatever was open stays open.
+    fn report_open_failure(&mut self, message: String) {
+        if self.gallery.is_empty() {
+            self.empty_notice = Some(message);
+            self.request_redraw();
+        } else {
+            self.show_error(message);
+        }
+    }
+
+    /// Lists the system photo library on another thread: it may take a while,
+    /// and the first time it waits for permission.
+    fn open_library(&mut self) {
+        let Some(library) = self.registry.library().cloned() else {
+            self.report_open_failure("Apple Photos can only be opened on macOS.".to_string());
+            return;
+        };
+        if self.listing_library {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let listing = thread::Builder::new()
+            .name("pica-library".into())
+            .spawn(move || {
+                let items = library.list().map_err(|error| error.to_string());
+                let _ = proxy.send_event(UserEvent::LibraryListed(items));
+            });
+        match listing {
+            Ok(_) => {
+                self.listing_library = true;
+                self.set_status("Opening Apple Photos…");
                 self.request_redraw();
             }
-            // Whatever was open stays open.
-            Err(error) if self.gallery.is_empty() => {
-                self.empty_notice = Some(format!("{error:#}"));
-                self.request_redraw();
+            Err(error) => self.report_open_failure(format!("Could not open Apple Photos: {error}")),
+        }
+    }
+
+    fn show_library(&mut self, items: Result<Vec<LibraryItem>, String>) {
+        self.listing_library = false;
+        match items {
+            Ok(items) if items.is_empty() => {
+                self.status = None;
+                self.report_open_failure("Your photo library has no pictures.".to_string());
             }
-            Err(error) => self.show_error(format!("{error:#}")),
+            Ok(items) => {
+                if let Err(error) = std::fs::create_dir_all(&self.library_edits) {
+                    // Saving will report the same problem if an edit is made.
+                    tracing::warn!(%error, "no folder for library edits");
+                }
+                self.persist_edits_now();
+                self.gallery.show_library(items);
+                self.show_new_photos(None);
+            }
+            Err(message) => {
+                self.status = None;
+                self.report_open_failure(message);
+            }
         }
     }
 
@@ -655,7 +743,11 @@ impl PicaApp {
     fn report_exports(&mut self) {
         for result in self.exports.finished() {
             match result {
-                Ok(path) => self.set_status(format!("Exported {}", file_name(&path))),
+                // A library picture's copy lands somewhere else, so say where.
+                Ok(path) => {
+                    let folder = path.parent().map(file_name).unwrap_or_default();
+                    self.set_status(format!("Exported {} to {folder}", file_name(&path)));
+                }
                 Err(message) => self.show_error(format!("Export failed: {message}")),
             }
         }
@@ -825,7 +917,8 @@ impl PicaApp {
         );
 
         // A script runs first, and its last step gets time to show.
-        let script_done = self.script.is_empty() && Instant::now() >= self.script_due;
+        let script_done =
+            self.script.is_empty() && !self.listing_library && Instant::now() >= self.script_due;
         let screenshot_ready = script_done
             && (self.display.is_some()
                 || self.gallery.is_empty()
@@ -976,6 +1069,7 @@ impl PicaApp {
         let mut open = None;
         let mut help = false;
         let empty = self.gallery.is_empty();
+        let has_library = self.registry.library().is_some();
         let held = empty || ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer();
         let show_chrome = self.chrome.visible(Instant::now(), held);
         self.chrome_drawn = show_chrome;
@@ -1053,12 +1147,16 @@ impl PicaApp {
                         }
                         ui.horizontal(|ui| {
                             // Centred by hand: a horizontal row starts at the left.
-                            ui.add_space((ui.available_width() - 250.0).max(0.0) / 2.0);
+                            let row = if has_library { 400.0 } else { 250.0 };
+                            ui.add_space((ui.available_width() - row).max(0.0) / 2.0);
                             if ui.button("Open folder…").clicked() {
                                 open = Some(Command::OpenFolder);
                             }
                             if ui.button("Open photo…").clicked() {
                                 open = Some(Command::OpenPhoto);
+                            }
+                            if has_library && ui.button("Open Apple Photos").clicked() {
+                                open = Some(Command::OpenLibrary);
                             }
                         });
                         ui.add_space(8.0);
@@ -1182,7 +1280,7 @@ impl PicaApp {
                             egui::Grid::new("pica-shortcuts")
                                 .spacing(Vec2::new(24.0, 6.0))
                                 .show(ui, |ui| {
-                                    for (keys, action) in shortcuts() {
+                                    for (keys, action) in shortcuts(has_library) {
                                         ui.label(RichText::new(keys).size(12.0).color(ACCENT));
                                         ui.label(RichText::new(action).size(12.0));
                                         ui.end_row();
@@ -1318,6 +1416,7 @@ impl PicaApp {
             Command::Export => self.start_export(),
             Command::OpenFolder => self.choose(Choice::Folder),
             Command::OpenPhoto => self.choose(Choice::Photo),
+            Command::OpenLibrary => self.open_library(),
             Command::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
             Command::Minimize => {
                 if let Some(window) = &self.window {
@@ -1456,6 +1555,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                 }
             }
             UserEvent::DecodeReady => self.drain_decode_results(),
+            UserEvent::LibraryListed(items) => self.show_library(items),
             UserEvent::SaveFailed => self.report_save_failures(),
             UserEvent::ExportFinished => self.report_exports(),
         }
@@ -1762,8 +1862,16 @@ fn bar_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).size(12.0)).frame(false)
 }
 
+/// A `.photoslibrary` package, which only the system library can show.
+fn is_system_library(path: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("photoslibrary"))
+}
+
 /// The shortcut sheet, in the words of this platform.
-fn shortcuts() -> [(String, &'static str); 13] {
+fn shortcuts(has_library: bool) -> Vec<(String, &'static str)> {
     let command = if cfg!(target_os = "macos") {
         "Cmd"
     } else {
@@ -1774,7 +1882,7 @@ fn shortcuts() -> [(String, &'static str); 13] {
     } else {
         "F11"
     };
-    [
+    let mut list = vec![
         ("Left Right".to_string(), "previous, next photo"),
         ("Home End".to_string(), "first, last photo"),
         ("scroll, pinch, + −".to_string(), "zoom"),
@@ -1791,7 +1899,11 @@ fn shortcuts() -> [(String, &'static str); 13] {
         (fullscreen.to_string(), "full screen"),
         ("?".to_string(), "show or hide this list"),
         ("Esc".to_string(), "close, leave full screen, quit"),
-    ]
+    ];
+    if has_library {
+        list.insert(9, (format!("{command}+L"), "open Apple Photos"));
+    }
+    list
 }
 
 /// Commands listed in `PICA_SMOKE_COMMANDS`, separated by commas.
