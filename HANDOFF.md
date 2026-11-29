@@ -68,7 +68,8 @@ shader rotation) and fix 7 (fit-sized targets).
   same-level copy when the window grows; `best_frame_copy`/`texture_cache.cached_copy`
   feed the planner.
 * Screen-fit requests carry a `FitSpec` and are sized by the decoder (ADR-0001), which
-  covers rotation and crop and does not wait for the preview.
+  covers rotation and crop and does not wait for the preview. Edits that change geometry
+  re-plan.
 * `Resized` debounces 150 ms, upgrades immediately from a larger cached frame, then
   re-plans. Verified in a real window: 1200×840 (texture 1500) → 3800×2400 (texture 3000).
 * Large windows no longer force a full decode: 3800×2400 from a 6000 px source targets

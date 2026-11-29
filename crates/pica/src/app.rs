@@ -107,6 +107,9 @@ pub struct PicaApp {
     frames_rendered: u32,
     retry_render_at: Option<Instant>,
     resize_settle_at: Option<Instant>,
+    /// The current image's fit specification as of the last prefetch plan, so an
+    /// edit re-plans only when it changes how many pixels the view needs.
+    planned_fit: Option<(u64, FitSpec)>,
 }
 
 impl PicaApp {
@@ -161,6 +164,7 @@ impl PicaApp {
             frames_rendered: 0,
             retry_render_at: None,
             resize_settle_at: None,
+            planned_fit: None,
         }
     }
 
@@ -330,6 +334,7 @@ impl PicaApp {
         let Some(current) = self.gallery.current_id() else {
             return;
         };
+        self.planned_fit = Some((current, self.fit_for(current)));
         let window = self.gallery.window_ids(prefetch::WINDOW_RADIUS);
         if let Some(decode) = &self.decode {
             decode.cancel_except(&window);
@@ -494,6 +499,11 @@ impl PicaApp {
 
     fn mark_edited(&mut self) {
         self.edit_session.mark_edited();
+        // A rotation or crop can need a larger decode than the one on screen.
+        let fit = self.gallery.current_id().map(|id| (id, self.fit_for(id)));
+        if fit != self.planned_fit {
+            self.request_prefetch();
+        }
         self.request_redraw();
     }
 

@@ -143,8 +143,8 @@ Three tiers (`DecodeLevel`):
   the smallest DCT scale (1/8, 1/4, 1/2, 1) that reaches it. The planner calls the same
   function to decide whether a cached copy still covers the view. No decode waits for
   another to learn an image's dimensions.
-* **Resize recovery.** A settled resize (150 ms) re-runs the planner; a larger cached
-  frame is shown immediately.
+* **Re-planning.** A navigation step, a settled resize (150 ms; a larger cached frame is
+  shown immediately) and an edit that changes crop or rotation all re-run the planner.
 * At fit, the display level is therefore `SCREEN`, not `FULL`. Full resolution is a zoom
   action, not a per-step cost.
 * **Known boundary:** `jpeg-decoder` does not expose an abort hook inside entropy decode.
