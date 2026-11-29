@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PicaError, Result};
+use crate::protect::check_writable_beside;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const SIDECAR_SUFFIX: &str = ".sidecar.json";
@@ -121,6 +122,14 @@ impl EditStack {
             && (self.contrast - 1.0).abs() < 1e-4
     }
 
+    /// Whether two stacks render the same, whenever each was saved.
+    pub fn same_adjustments(&self, other: &Self) -> bool {
+        self.normalized_rotation() == other.normalized_rotation()
+            && self.crop == other.crop
+            && self.exposure_ev == other.exposure_ev
+            && self.contrast == other.contrast
+    }
+
     pub fn normalized_rotation(&self) -> i32 {
         self.rotation_quarters.rem_euclid(4)
     }
@@ -189,8 +198,13 @@ pub fn load(image: &Path) -> Result<Option<EditStack>> {
 ///
 /// Order: serialize → unique temp file → write → `sync_all` → `rename` →
 /// best-effort parent-directory fsync. The temp file is removed on failure.
+///
+/// Refuses to write inside a photo library, or over a sidecar this version
+/// cannot fully read (ADR-0011).
 pub fn save_atomic(image: &Path, stack: &EditStack) -> Result<()> {
+    check_writable_beside(image)?;
     let target = sidecar_path(image);
+    check_replaceable(&target)?;
     let mut stack = stack.clone();
     stack.normalize();
 
@@ -217,6 +231,30 @@ pub fn save_atomic(image: &Path, stack: &EditStack) -> Result<()> {
     Ok(())
 }
 
+/// An existing sidecar may only be replaced if nothing in it would be lost.
+fn check_replaceable(sidecar: &Path) -> Result<()> {
+    let bytes = match fs::read(sidecar) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(PicaError::io(sidecar, error)),
+    };
+    let name = sidecar
+        .file_name()
+        .unwrap_or(sidecar.as_os_str())
+        .to_string_lossy();
+    match serde_json::from_slice::<EditStack>(&bytes) {
+        Ok(existing) if existing.version <= SCHEMA_VERSION => Ok(()),
+        Ok(_) => Err(PicaError::refused(
+            sidecar,
+            format!("{name} was written by a newer version of Pica"),
+        )),
+        Err(_) => Err(PicaError::refused(
+            sidecar,
+            format!("{name} is damaged; move it aside to save new edits"),
+        )),
+    }
+}
+
 fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
@@ -227,6 +265,13 @@ fn sync_parent_dir(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// What the writer thread is asked to do, in order.
+enum Message {
+    Write(WriteJob),
+    /// Answer once everything queued before this has been dealt with.
+    Wait(Sender<()>),
 }
 
 /// A serialized write request for the background persister.
@@ -253,7 +298,7 @@ pub type FailureWaker = Arc<dyn Fn() + Send + Sync>;
 /// safety. It also keeps an in-memory overlay of queued writes so reopening an
 /// image before its write reaches disk cannot read a stale sidecar.
 pub struct SidecarWriter {
-    tx: Option<Sender<WriteJob>>,
+    tx: Option<Sender<Message>>,
     handle: Option<JoinHandle<()>>,
     /// Latest unsaved stack per image (queued, in flight or failed), removed
     /// once durable.
@@ -269,7 +314,7 @@ impl SidecarWriter {
 
     /// Spawns the writer thread; `wake` fires after each failed write.
     pub fn with_waker(wake: FailureWaker) -> Self {
-        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let (tx, rx) = mpsc::channel::<Message>();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let failures = Arc::new(Mutex::new(Vec::new()));
         let worker_pending = Arc::clone(&pending);
@@ -277,7 +322,14 @@ impl SidecarWriter {
         let handle = thread::Builder::new()
             .name("pica-sidecar-writer".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Ok(message) = rx.recv() {
+                    let job = match message {
+                        Message::Write(job) => job,
+                        Message::Wait(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
                     match save_atomic(&job.image, &job.stack) {
                         Ok(()) => {
                             if let Ok(mut pending) = worker_pending.lock() {
@@ -332,11 +384,11 @@ impl SidecarWriter {
         }
 
         let sent = if let Some(tx) = &self.tx {
-            tx.send(WriteJob {
+            tx.send(Message::Write(WriteJob {
                 image: image.clone(),
                 stack,
                 token,
-            })
+            }))
             .is_ok()
         } else {
             false
@@ -351,6 +403,16 @@ impl SidecarWriter {
                 {
                     pending.remove(&image);
                 }
+            }
+        }
+    }
+
+    /// Blocks until every write queued so far has succeeded or failed.
+    pub fn wait(&self) {
+        let (done, finished) = mpsc::channel();
+        if let Some(tx) = &self.tx {
+            if tx.send(Message::Wait(done)).is_ok() {
+                let _ = finished.recv();
             }
         }
     }

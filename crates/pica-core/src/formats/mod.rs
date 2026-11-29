@@ -9,19 +9,23 @@ mod raster;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::error::{PicaError, Result};
 use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
+use crate::library::PhotoLibrary;
 use crate::metadata::ExifInfo;
+use crate::photo::{LibraryItem, Photo};
 
 pub use jpeg::JpegFormat;
 pub use raster::RasterFormat;
 
 /// Largest frame that will be allocated.
-const MAX_DECODE_PIXELS: u64 = 120_000_000;
+pub const MAX_DECODE_PIXELS: u64 = 120_000_000;
 
-fn check_size(width: u32, height: u32, limit: u64) -> Result<()> {
+/// Refuses images that would take unreasonable memory (ADR-0003).
+pub fn check_size(width: u32, height: u32, limit: u64) -> Result<()> {
     let pixels = u64::from(width) * u64::from(height);
     if pixels > limit {
         return Err(PicaError::Invalid(format!(
@@ -120,9 +124,11 @@ pub trait FormatDecoder: Send + Sync {
     fn decode_full(&self, path: &Path, cancel: &AtomicBool) -> Result<DecodedFrame>;
 }
 
-/// Maps file extensions to decoders.
+/// Where pixels come from: a decoder for each file extension, and the system
+/// photo library if there is one.
 pub struct DecoderRegistry {
     decoders: Vec<Box<dyn FormatDecoder>>,
+    library: Option<Arc<dyn PhotoLibrary>>,
 }
 
 impl Default for DecoderRegistry {
@@ -135,11 +141,69 @@ impl DecoderRegistry {
     pub fn new_default() -> Self {
         Self {
             decoders: vec![Box::new(JpegFormat), Box::new(RasterFormat)],
+            library: None,
         }
     }
 
     pub fn register(&mut self, decoder: Box<dyn FormatDecoder>) {
         self.decoders.push(decoder);
+    }
+
+    /// Registers a decoder ahead of those already there, to take over the
+    /// extensions it supports.
+    pub fn prefer(&mut self, decoder: Box<dyn FormatDecoder>) {
+        self.decoders.insert(0, decoder);
+    }
+
+    pub fn set_library(&mut self, library: Arc<dyn PhotoLibrary>) {
+        self.library = Some(library);
+    }
+
+    pub fn library(&self) -> Option<&Arc<dyn PhotoLibrary>> {
+        self.library.as_ref()
+    }
+
+    /// The library holding `item`.
+    fn library_for(&self, item: &LibraryItem) -> Result<&dyn PhotoLibrary> {
+        self.library.as_deref().ok_or_else(|| {
+            PicaError::Library(format!(
+                "there is no photo library to read {} from",
+                item.name
+            ))
+        })
+    }
+
+    /// Level 0 for any photo; see [`FormatDecoder::decode_fast_preview`].
+    pub fn decode_preview(
+        &self,
+        photo: &Photo,
+        cancel: &AtomicBool,
+    ) -> Result<Option<DecodedFrame>> {
+        match photo {
+            Photo::File(path) => require_decoder(self, path)?.decode_fast_preview(path, cancel),
+            Photo::Library(item) => self.library_for(item)?.preview(item, cancel),
+        }
+    }
+
+    /// Level 1 for any photo; see [`FormatDecoder::decode_scaled`].
+    pub fn decode_scaled(
+        &self,
+        photo: &Photo,
+        target: DecodeTarget,
+        cancel: &AtomicBool,
+    ) -> Result<DecodedFrame> {
+        match photo {
+            Photo::File(path) => require_decoder(self, path)?.decode_scaled(path, target, cancel),
+            Photo::Library(item) => self.library_for(item)?.scaled(item, target, cancel),
+        }
+    }
+
+    /// Every pixel of any photo.
+    pub fn decode_full(&self, photo: &Photo, cancel: &AtomicBool) -> Result<DecodedFrame> {
+        match photo {
+            Photo::File(path) => require_decoder(self, path)?.decode_full(path, cancel),
+            Photo::Library(item) => Ok(self.library_for(item)?.original(item, cancel)?.frame),
+        }
     }
 
     pub fn decoder_for(&self, path: &Path) -> Option<&dyn FormatDecoder> {
@@ -158,8 +222,8 @@ impl DecoderRegistry {
     pub fn supported_extensions(&self) -> Vec<String> {
         // Decoders do not enumerate extensions, so probe a representative set.
         const CANDIDATES: &[&str] = &[
-            "jpg", "jpeg", "jpe", "jfif", "png", "webp", "avif", "heic", "heif", "tif", "tiff",
-            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+            "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "avif", "heic", "heif",
+            "tif", "tiff", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
         ];
         CANDIDATES
             .iter()
@@ -219,6 +283,17 @@ pub(crate) fn finish_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_viewable_extension_is_listed() {
+        let registry = DecoderRegistry::new_default();
+        let listed = registry.supported_extensions();
+        for ext in [
+            "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff",
+        ] {
+            assert!(listed.iter().any(|listed| listed == ext), "{ext}");
+        }
+    }
 
     #[test]
     fn extension_matching_is_case_insensitive() {

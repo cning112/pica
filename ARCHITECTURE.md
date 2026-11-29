@@ -34,6 +34,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | GPU | `wgpu` 30, WGSL |
 | Overlay UI | `egui` 0.37 + `egui-wgpu` + `egui-winit` |
 | JPEG | `jpeg-decoder` 0.3 (DCT shrink-on-load: 1/8, 1/4, 1/2, 1) |
+| HEIC and screen-size JPEG (macOS) | ImageIO through `objc2` bindings, in `pica-apple` ([ADR-0027](docs/adr/0027-macos-decodes-jpeg-for-the-screen-with-imageio.md)) |
 | Other raster formats | `image` 0.25, averaged down ([ADR-0008](docs/adr/0008-raster-formats-through-the-image-crate.md)) |
 | EXIF | `kamadak-exif` + a small TIFF walker for IFD1 thumbnails |
 | Colour | `qcms` 0.3 |
@@ -58,18 +59,40 @@ crates/
     src/formats/mod.rs       FormatDecoder trait, registry, DecodedFrame
     src/formats/jpeg.rs      DCT-scaled/full/preview JPEG decode
     src/formats/raster.rs    PNG, GIF, WebP, BMP, TIFF via `image`
+    src/photo.rs             a photo: a file or a library item
+    src/library.rs           PhotoLibrary trait
+    src/budget.rs            pixels that may be decoding at once
     src/cache.rs             byte-budgeted LRU
     src/decode.rs            priority queue, worker pool, cancellation tokens
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
     src/edit_session.rs      binds edits to their image; debounce + flush policy
     src/export.rs            bakes edits into a new JPEG/PNG file
+    src/description.rs       XMP and IPTC carried into exports
+    src/protect.rs           where writing is refused
+  pica-apple/                macOS frameworks behind safe interfaces
+    src/imageio.rs           HEIC through ImageIO
+    src/jpeg.rs              screen-size JPEG through ImageIO
+    src/bitmap.rs            CGImage → sRGB RGBA8
+    src/photos.rs            the system photo library through PhotoKit
+    src/open_events.rs       files opened from Finder
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
     src/gpu.rs               surface/device, image pipeline, texture cache
     src/shaders/image.wgsl   linear-light image shader
     src/view.rs              fit / cursor-anchored zoom / pan clamp
-    src/gallery.rs           directory scan, natural sort, window ids
+    src/gallery.rs           open photos, cursor, natural sort
+    src/scan.rs              recursive folder walk and what it skipped
+    src/watch.rs             change events for the open folder
+    src/folders.rs           which folder is shown and which is on its way
+    src/files.rs             system trash and file manager
+    src/edges.rs             resizing the frameless window
+    src/failures.rs          which photos failed to decode
+    src/platform.rs          what each platform adds; where data lives
+    src/folder_library.rs    a folder posing as a library, for tests
+    src/chrome.rs            when overlay controls are visible
+    src/commands.rs          commands and their key bindings
+    src/diagnostics.rs       log file and panic report
     src/prefetch.rs          pure prefetch policy (what/which/quality)
     src/exports.rs           background export threads
     src/selftest.rs          headless GPU verification
@@ -82,9 +105,13 @@ colour, caching, sidecars and (soon) indexing can be tested headlessly.
 
 ## 4. Data flow
 
+The window draws only when something changes: input, a decode result, a timer (hiding
+controls, expiring a message, saving edits) or a repaint egui asked for.
+
 ```mermaid
 flowchart LR
-    FS[(Filesystem)] -->|scan_directory| G[Gallery]
+    FS[(Filesystem)] -->|background scan| G[Gallery]
+    FS -->|change events| G
     G -->|navigate| P[Prefetch window<br/>3 ahead, 1 behind]
     P -->|DecodeTask + AtomicBool| Q[Priority heap]
     Q --> W[Decode workers<br/>2–6 threads]
@@ -170,6 +197,7 @@ Memory caps:
 | CPU decoded frames | 512 MB, 64 entries | `ByteLru` evicts by measured buffer bytes |
 | GPU textures | 256 MB, 5 entries | `TextureCache` refreshes the current image then evicts LRU |
 | Single frame guard | 120 MP decoded, 250 MP stored | `jpeg.rs` refuses larger ([ADR-0003](docs/adr/0003-contain-decoder-failures-per-image.md)) |
+| Decoding at once | 160 MP stored | `budget.rs`; a larger photo decodes alone ([ADR-0028](docs/adr/0028-limit-the-pixels-being-decoded-at-once.md)) |
 
 The current image is protected from texture eviction unless it is the only entry left.
 The five-entry GPU budget deliberately matches the five screen-fit textures of the
@@ -189,7 +217,8 @@ prefetch window, so a step lands on an already-uploaded sharp texture.
    that observe cancellation. Missing/malformed profiles are treated as sRGB; sRGB
    profiles are skipped to avoid needless matrix round-trips.
 5. **Upload**: `Rgba8UnormSrgb` textures, so hardware converts sRGB texels to linear on
-   sample.
+   sample. An image larger than one texture is split into tiles with a one-pixel border
+   ([ADR-0023](docs/adr/0023-large-images-are-drawn-in-tiles.md)).
 6. **Shader** (`image.wgsl`), all in linear light:
    `UV rotate/crop → C·2^EV → contrast around 18% grey → sRGB encode`.
 7. **Output**: the swapchain is a linear `Bgra8Unorm` surface (egui's preferred format);
@@ -229,6 +258,9 @@ surface today.
   its `fsync` completes reads the queued stack, not a stale sidecar.
 * A failed write is shown to the user and the edit stack is kept for the session
   ([ADR-0004](docs/adr/0004-report-failed-sidecar-writes.md)).
+* A save is refused over a sidecar that is damaged or from a newer schema version, and
+  inside photo library packages
+  ([ADR-0011](docs/adr/0011-never-overwrite-what-pica-cannot-read.md)).
 * Originals are never modified. Unknown JSON fields are ignored by serde; values are
   clamped on load and before every save.
 
@@ -249,8 +281,10 @@ SQLite and background compaction when a block exceeds 30% dead bytes.
 ### 5.6 Windowing pragmatism
 
 Borderless (`decorations: false`) dark window with an in-app title bar. Drag the top
-46 px strip to move the window; `Close` / `Esc` / `Cmd+Q` quit; `F11` fullscreen;
-`Cmd+M` minimises. No per-pixel transparent overlay or click-through hit-testing.
+46 px strip to move the window; `Close` / `Cmd+Q` quit; `Esc` steps back and then quits;
+`F11` or `Ctrl+Cmd+F` toggles fullscreen;
+`Cmd+M` minimises. Edges resize and a double-click on the strip maximises
+([ADR-0026](docs/adr/0026-the-borderless-window-resizes-itself.md)). No per-pixel transparent overlay or click-through hit-testing.
 
 ---
 
@@ -281,6 +315,9 @@ Borderless (`decorations: false`) dark window with an in-app title bar. Drag the
 | Thread | Responsibility |
 |---|---|
 | winit/main | input, egui, GPU submit/present, cache bookkeeping |
+| `pica-scan` (per scan) | folder walk |
+| `pica-library` | listing the photo library |
+| watcher (`notify`) | filesystem events for the open folder |
 | `pica-decode-N` (2–6) | header parse, decode, orientation, ICC, result send |
 | `pica-sidecar-writer` | atomic JSON writes and fsync |
 | `pica-export` (per export) | full decode, bake, encode, write |
@@ -293,7 +330,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 131 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace`: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
   view maths, egui sizing behaviour, gallery sorting, bare-filename resolution,
@@ -316,23 +353,29 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 9. Deliberate decisions / limitations
 
-* **One path per launch / drag-and-drop.** No native file dialog yet; directories are
-  scanned directly. This keeps Phase 1 dependency-light.
+* **One path per launch / drag-and-drop.** Folders are scanned in the background with a
+  bounded walk ([ADR-0013](docs/adr/0013-open-folders-recursively-and-explain.md)) and
+  watched for changes
+  ([ADR-0020](docs/adr/0020-follow-the-folder-from-a-background-scan.md)).
+* **A lost GPU device is rebuilt** from the frames in memory
+  ([ADR-0024](docs/adr/0024-rebuild-graphics-after-a-lost-device.md)).
 * **No database in Phase 1.** A directory scan is fast enough for MVP and makes the
   viewer usable immediately; Phase 3a introduces the index without changing the UI API.
 * **Crop rect is in the sidecar and shader but has no drag handles.** Exposure, contrast
   and rotation are fully wired.
 * **Export** writes a new file with edits baked in on the CPU
   ([ADR-0009](docs/adr/0009-export-bakes-edits-on-the-cpu.md)); it converts to sRGB and
-  carries EXIF but not XMP/IPTC.
+  carries EXIF, plus XMP and IPTC from JPEG sources
+  ([ADR-0029](docs/adr/0029-exports-keep-captions-and-keywords.md)).
 * **Display P3 output** is future work; P3 input is converted to sRGB.
 * **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
   previews are decoded on demand rather than stored.
-* **No HEIC, AVIF or RAW.** The `FormatDecoder` registry is where they would be added.
+* **HEIC on macOS only**, through ImageIO
+  ([ADR-0017](docs/adr/0017-apple-frameworks-in-their-own-crate.md)). No AVIF or RAW; the
+  `FormatDecoder` registry is where they would be added.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
-* **Remaining perf work:** Display P3 photos still miss the sharp target when an arrow
-  key is held; background folder scanning; a thumbnail cache.
+* **Remaining perf work:** held-key stepping on Linux and Windows; a thumbnail cache.
 
 ---
 
@@ -353,6 +396,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 | 3a | Virtualized thumbnail grid | not started |
 | 3b | 128 MB WebP thumbnail packs + compaction | not started |
 | 3b | PNG/GIF/WebP/BMP/TIFF decoding | done |
-| 3b | HEIC/AVIF/RAW decoders | not started |
-| 3b | macOS Photos (PhotoKit, read-only source) | not started |
+| 3b | HEIC decoding (macOS) | done |
+| 3b | AVIF/RAW decoders | not started |
+| 3b | macOS Photos (PhotoKit, read-only source) | done, not yet tried against a real library |
 | – | Display P3 output | not started |

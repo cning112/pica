@@ -12,7 +12,6 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,6 +22,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use crate::error::{PicaError, Result};
 use crate::fit::DecodeTarget;
 use crate::formats::{DecodedFrame, DecoderRegistry};
+use crate::photo::Photo;
 
 /// Which quality tier a decode belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,7 +67,7 @@ impl DecodeLevel {
 pub struct DecodeTask {
     /// Stable identifier assigned by the caller (index within the folder).
     pub file_id: u64,
-    pub path: PathBuf,
+    pub photo: Photo,
     pub priority: DecodePriority,
     pub level: DecodeLevel,
     /// How large the result has to be.
@@ -78,13 +78,13 @@ pub struct DecodeTask {
 impl DecodeTask {
     pub fn new(
         file_id: u64,
-        path: impl Into<PathBuf>,
+        photo: impl Into<Photo>,
         level: DecodeLevel,
         target: DecodeTarget,
     ) -> Self {
         Self {
             file_id,
-            path: path.into(),
+            photo: photo.into(),
             priority: level.priority(),
             level,
             target,
@@ -478,7 +478,7 @@ fn decode_contained(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Opt
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("unknown reason");
             Err(PicaError::decode(
-                &task.path,
+                task.photo.name(),
                 format!("decoder crashed: {reason}"),
             ))
         },
@@ -487,18 +487,11 @@ fn decode_contained(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Opt
 
 /// `Ok(None)`: there is no quick preview for this file.
 fn decode_task(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Option<DecodedFrame>> {
-    let decoder = registry
-        .decoder_for(&task.path)
-        .ok_or_else(|| PicaError::Unsupported(task.path.display().to_string()))?;
-
+    let (photo, cancel) = (&task.photo, &task.cancel_token);
     match task.level {
-        DecodeLevel::Preview => decoder.decode_fast_preview(&task.path, &task.cancel_token),
-        DecodeLevel::ScreenFit => decoder
-            .decode_scaled(&task.path, task.target, &task.cancel_token)
-            .map(Some),
-        DecodeLevel::FullRes => decoder
-            .decode_full(&task.path, &task.cancel_token)
-            .map(Some),
+        DecodeLevel::Preview => registry.decode_preview(photo, cancel),
+        DecodeLevel::ScreenFit => registry.decode_scaled(photo, task.target, cancel).map(Some),
+        DecodeLevel::FullRes => registry.decode_full(photo, cancel).map(Some),
     }
 }
 
@@ -599,7 +592,7 @@ mod tests {
             heap.push(Queued {
                 task: DecodeTask {
                     file_id: seq,
-                    path: PathBuf::from("x.fake"),
+                    photo: "x.fake".into(),
                     priority,
                     level: DecodeLevel::FullRes,
                     target: DecodeTarget::Full,

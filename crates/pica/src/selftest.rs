@@ -12,12 +12,12 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{bail, Context, Result};
 use pica_core::decode::DecodeLevel;
 use pica_core::export::bake;
-use pica_core::{CropRect, DecodeTarget, DecoderRegistry, EditStack, ImageBuf};
+use pica_core::{CropRect, DecodeTarget, EditStack, ImageBuf};
 
 use crate::gpu::ImageRenderer;
 
 pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
-    let registry = DecoderRegistry::new_default();
+    let registry = crate::platform::decoders();
     let decoder = registry
         .decoder_for(image_path)
         .with_context(|| format!("unsupported format: {}", image_path.display()))?;
@@ -184,6 +184,39 @@ pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
     println!("export max channel difference: {export_diff}");
     if export_diff > 4 {
         bail!("exported pixels differ from the rendered ones (max {export_diff})");
+    }
+
+    // Splitting an image into small textures must not show (ADR-0023). Crop
+    // and rotation at sizes that make the sampler filter between texels; tone
+    // adjustments are left out, because they magnify its rounding.
+    let mut tiled_renderer = ImageRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    tiled_renderer.limit_tiles(97);
+    let sizes = [(bw, bh), (bw * 2 / 3 + 1, bh * 2 / 3 + 1), (bw * 3, bh * 3)];
+    let mut tile_diff = 0;
+    for (width, height) in sizes {
+        let [whole, tiled] = [&renderer, &tiled_renderer].map(|renderer| {
+            render_frame(
+                &device,
+                &queue,
+                renderer,
+                &frame,
+                width,
+                height,
+                edits.rotation_quarters,
+                edits.crop,
+                0.0,
+                1.0,
+            )
+        });
+        tile_diff = whole?
+            .iter()
+            .zip(&tiled?)
+            .map(|(a, b)| a.abs_diff(*b))
+            .fold(tile_diff, u8::max);
+    }
+    println!("tiled max channel difference: {tile_diff}");
+    if tile_diff > 2 {
+        bail!("an image drawn in tiles differs from a single texture (max {tile_diff})");
     }
 
     let image = image::RgbaImage::from_raw(frame.width, frame.height, identity)

@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use lru::LruCache;
-use pica_core::{CropRect, DecodeLevel, DecodedFrame, ImageBuf};
+use pica_core::{CropRect, DecodeLevel, DecodedFrame};
 use winit::window::Window;
 
 use crate::prefetch::CachedCopy;
@@ -22,6 +23,16 @@ pub const BACKDROP: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
+/// Trouble the graphics system reports on its own time.
+pub enum Trouble {
+    /// The device is gone, with everything made from it (ADR-0024).
+    Lost(String),
+    /// There was not enough graphics memory for something.
+    Full,
+    /// Something it was asked to do failed.
+    Error(String),
+}
+
 /// Everything needed to present frames to one window.
 pub struct Gpu {
     pub _instance: wgpu::Instance,
@@ -31,10 +42,17 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
     pub format: wgpu::TextureFormat,
+    /// Set as soon as the device reports itself lost.
+    lost: Arc<AtomicBool>,
 }
 
 impl Gpu {
-    pub fn new(window: Arc<Window>) -> Result<Self> {
+    /// `report` is called, possibly from another thread, when the device is
+    /// lost or an operation on it fails.
+    pub fn new(
+        window: Arc<Window>,
+        report: impl Fn(Trouble) + Send + Sync + 'static,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(window.clone())
@@ -54,12 +72,31 @@ impl Gpu {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pica"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            // The adapter's own texture limit keeps tiling rare (ADR-0023).
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+                ..wgpu::Limits::default()
+            },
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
         }))
         .context("could not create a wgpu device")?;
+
+        let report = Arc::new(report);
+        let lost = Arc::new(AtomicBool::new(false));
+        let (flag, tell) = (lost.clone(), report.clone());
+        device.set_device_lost_callback(move |reason, message| {
+            flag.store(true, Ordering::Release);
+            tell(Trouble::Lost(format!("{reason:?}: {message}")));
+        });
+        // The default handler ends the process.
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            report(match error {
+                wgpu::Error::OutOfMemory { .. } => Trouble::Full,
+                other => Trouble::Error(other.to_string()),
+            });
+        }));
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
@@ -110,7 +147,21 @@ impl Gpu {
             queue,
             config,
             format,
+            lost,
         })
+    }
+
+    /// Whether the device has gone. Asking lets it report a loss that is
+    /// pending; `wait` allows it the time to.
+    pub fn is_lost(&self, wait: bool) -> bool {
+        let poll = if wait {
+            wgpu::PollType::wait_indefinitely()
+        } else {
+            wgpu::PollType::Poll
+        };
+        // The answer arrives through the callback, not the result.
+        let _ = self.device.poll(poll);
+        self.lost.load(Ordering::Acquire)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -149,18 +200,67 @@ struct ImageUniforms {
     params: [f32; 4],
 }
 
-/// A decoded frame uploaded to the GPU, plus the bind group that samples it.
+/// Which part of the whole image one texture holds and draws.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+struct TileUniforms {
+    /// Image coordinates this tile draws: min x, min y, max x, max y.
+    owned: [f32; 4],
+    /// Image coordinates of the texture's origin, and the scale to its own.
+    place: [f32; 4],
+}
+
+/// How one side of an image is split between textures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    /// First texel drawn from this texture, and one past the last.
+    drawn: (u32, u32),
+    /// First texel stored and how many: those drawn and a border of one.
+    start: u32,
+    length: u32,
+}
+
+/// Splits `size` texels into spans no longer than `max`, which is at least 3.
+fn spans(size: u32, max: u32) -> Vec<Span> {
+    if size <= max {
+        return vec![Span {
+            drawn: (0, size),
+            start: 0,
+            length: size,
+        }];
+    }
+    let step = max - 2;
+    (0..size.div_ceil(step))
+        .map(|index| {
+            let from = index * step;
+            let to = (from + step).min(size);
+            let start = from.saturating_sub(1);
+            Span {
+                drawn: (from, to),
+                start,
+                length: (to + 1).min(size) - start,
+            }
+        })
+        .collect()
+}
+
+/// The drawn range of a span in image coordinates. The outer tiles also take
+/// the image's edges, however they round.
+fn drawn_range(span: Span, size: u32) -> (f32, f32) {
+    let (from, to) = span.drawn;
+    let at = |texel: u32| texel as f32 / size as f32;
+    (
+        if from == 0 { -1.0 } else { at(from) },
+        if to == size { 2.0 } else { at(to) },
+    )
+}
+
+/// A decoded frame uploaded to the GPU, as one texture or several.
 pub struct CachedTexture {
-    /// Kept alive alongside the view/bind group.
-    #[allow(dead_code)]
-    pub texture: wgpu::Texture,
-    #[allow(dead_code)]
-    pub view: wgpu::TextureView,
-    pub bind_group: wgpu::BindGroup,
-    /// Texture dimensions (may be capped by the device limit).
-    #[allow(dead_code)]
+    /// A bind group for each tile; it keeps its texture alive.
+    tiles: Vec<wgpu::BindGroup>,
+    /// Dimensions of the uploaded frame.
     pub width: u32,
-    #[allow(dead_code)]
     pub height: u32,
     /// Dimensions of the decoded frame, for view geometry.
     pub image_width: u32,
@@ -177,6 +277,8 @@ pub struct ImageRenderer {
     uniforms: wgpu::Buffer,
     /// True when the target is a linear format and the shader must encode sRGB.
     encode_output: bool,
+    /// Longest side of one texture.
+    max_tile: u32,
 }
 
 impl ImageRenderer {
@@ -213,6 +315,16 @@ impl ImageRenderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -285,11 +397,17 @@ impl ImageRenderer {
             sampler,
             uniforms,
             encode_output: !target_format.is_srgb(),
+            max_tile: device.limits().max_texture_dimension_2d.max(3),
         }
     }
 
-    /// Uploads a decoded frame as an sRGB texture. Oversized images are first
-    /// downscaled to the device's maximum texture dimension.
+    /// Tiles smaller than the device needs, so the self-test can try them.
+    pub fn limit_tiles(&mut self, max: u32) {
+        self.max_tile = max.clamp(3, self.max_tile);
+    }
+
+    /// Uploads a decoded frame as sRGB textures: one, unless it is larger
+    /// than a texture can be (ADR-0023).
     pub fn upload_frame(
         &self,
         device: &wgpu::Device,
@@ -297,23 +415,36 @@ impl ImageRenderer {
         frame: &DecodedFrame,
         level: DecodeLevel,
     ) -> CachedTexture {
-        let max_dim = device.limits().max_texture_dimension_2d.max(1);
-        let mut width = frame.width;
-        let mut height = frame.height;
-        let mut pixels: Cow<'_, [u8]> = Cow::Borrowed(&frame.pixels_rgba8);
+        let columns = spans(frame.width, self.max_tile);
+        let tiles = spans(frame.height, self.max_tile)
+            .into_iter()
+            .flat_map(|row| columns.iter().map(move |column| (*column, row)))
+            .map(|(column, row)| self.upload_tile(device, queue, frame, column, row))
+            .collect();
 
-        if width > max_dim || height > max_dim {
-            let image = ImageBuf::from_rgba8(frame.width, frame.height, frame.pixels_rgba8.clone())
-                .expect("decoded frame has a consistent RGBA buffer")
-                .downscaled_to_fit(max_dim);
-            width = image.width();
-            height = image.height();
-            pixels = Cow::Owned(image.into_rgba8());
+        let (logical_width, logical_height) = frame.logical_dimensions();
+        CachedTexture {
+            tiles,
+            width: frame.width,
+            height: frame.height,
+            image_width: logical_width,
+            image_height: logical_height,
+            level,
+            bytes: u64::from(frame.width) * u64::from(frame.height) * 4,
         }
+    }
 
+    fn upload_tile(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &DecodedFrame,
+        column: Span,
+        row: Span,
+    ) -> wgpu::BindGroup {
         let size = wgpu::Extent3d {
-            width,
-            height,
+            width: column.length,
+            height: row.length,
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -326,6 +457,7 @@ impl ImageRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let first = u64::from(row.start) * u64::from(frame.width) + u64::from(column.start);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -333,17 +465,36 @@ impl ImageRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &pixels,
+            &frame.pixels_rgba8,
             wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
+                offset: first * 4,
+                bytes_per_row: Some(frame.width * 4),
+                rows_per_image: Some(row.length),
             },
             size,
         );
 
+        let (left, right) = drawn_range(column, frame.width);
+        let (top, bottom) = drawn_range(row, frame.height);
+        let place = |span: Span, side: u32| {
+            (
+                span.start as f32 / side as f32,
+                side as f32 / span.length as f32,
+            )
+        };
+        let (x, x_scale) = place(column, frame.width);
+        let (y, y_scale) = place(row, frame.height);
+        let tile = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pica-tile-uniforms"),
+            contents: bytemuck::bytes_of(&TileUniforms {
+                owned: [left, top, right, bottom],
+                place: [x, y, x_scale, y_scale],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pica-frame-bind-group"),
             layout: &self.bind_group_layout,
             entries: &[
@@ -359,21 +510,12 @@ impl ImageRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: tile.as_entire_binding(),
+                },
             ],
-        });
-
-        let (logical_width, logical_height) = frame.logical_dimensions();
-        CachedTexture {
-            texture,
-            view,
-            bind_group,
-            width,
-            height,
-            image_width: logical_width,
-            image_height: logical_height,
-            level,
-            bytes: u64::from(width) * u64::from(height) * 4,
-        }
+        })
     }
 
     /// Clears the target to the backdrop colour.
@@ -447,8 +589,10 @@ impl ImageRenderer {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &texture.bind_group, &[]);
-        pass.draw(0..6, 0..1);
+        for tile in &texture.tiles {
+            pass.set_bind_group(0, tile, &[]);
+            pass.draw(0..6, 0..1);
+        }
     }
 }
 
@@ -530,5 +674,27 @@ impl TextureCache {
     pub fn clear(&mut self) {
         self.cache.clear();
         self.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spans_draw_every_texel_once_within_the_limit() {
+        for (size, max) in [(1, 3), (8, 8), (9, 8), (100, 7), (16_385, 16_384)] {
+            let spans = spans(size, max);
+            let mut next = 0;
+            for span in &spans {
+                assert_eq!(span.drawn.0, next, "{size}/{max}");
+                next = span.drawn.1;
+                assert!(span.length <= max, "{size}/{max}: {span:?}");
+                // A border on every side that has a neighbour.
+                assert_eq!(span.start, span.drawn.0.saturating_sub(1));
+                assert_eq!(span.start + span.length, (span.drawn.1 + 1).min(size));
+            }
+            assert_eq!(next, size);
+        }
     }
 }

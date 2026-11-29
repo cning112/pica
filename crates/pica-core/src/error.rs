@@ -23,6 +23,14 @@ pub enum PicaError {
     #[error("unsupported image format: {0}")]
     Unsupported(String),
 
+    /// A write that would have destroyed something (ADR-0011).
+    #[error("{reason}")]
+    Refused { path: PathBuf, reason: String },
+
+    /// A system photo library could not do what was asked.
+    #[error("{0}")]
+    Library(String),
+
     #[error("operation cancelled")]
     Cancelled,
 
@@ -38,6 +46,13 @@ impl PicaError {
         }
     }
 
+    pub fn refused(path: impl AsRef<Path>, reason: impl Into<String>) -> Self {
+        Self::Refused {
+            path: path.as_ref().to_path_buf(),
+            reason: reason.into(),
+        }
+    }
+
     pub fn decode(path: impl AsRef<Path>, err: impl std::fmt::Display) -> Self {
         Self::Decode {
             path: path.as_ref().to_path_buf(),
@@ -48,6 +63,19 @@ impl PicaError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
+
+    /// What went wrong, without the path, for messages that already name the
+    /// file.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                "the file no longer exists".to_string()
+            }
+            Self::Io { source, .. } => source.to_string(),
+            Self::Decode { message, .. } => message.clone(),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Returns `Err(Cancelled)` if the cooperative cancellation flag is set.
@@ -57,5 +85,19 @@ pub fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
         Err(PicaError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_does_not_repeat_the_path() {
+        let decode = PicaError::decode("/photos/a.jpg", "bad marker");
+        assert_eq!(decode.reason(), "bad marker");
+
+        let gone = PicaError::io("/photos/a.jpg", io::ErrorKind::NotFound.into());
+        assert_eq!(gone.reason(), "the file no longer exists");
     }
 }

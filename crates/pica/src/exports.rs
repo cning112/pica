@@ -7,8 +7,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use pica_core::export::export;
-use pica_core::{DecoderRegistry, EditStack};
+use pica_core::export::{export, export_from_library};
+use pica_core::{DecoderRegistry, EditStack, Photo};
 
 pub type ExportResult = Result<PathBuf, String>;
 
@@ -30,22 +30,30 @@ impl Default for Exports {
 }
 
 impl Exports {
-    /// Exports `source` with `edits`; `wake` fires once the result is ready.
+    /// Exports `photo` with `edits`: a file beside itself, a library picture
+    /// into `library_exports`. `wake` fires once the result is ready.
     pub fn start(
         &mut self,
         registry: Arc<DecoderRegistry>,
-        source: PathBuf,
+        photo: Photo,
         edits: EditStack,
+        library_exports: PathBuf,
         wake: impl FnOnce() + Send + 'static,
     ) {
         let sender = self.sender.clone();
         let work = move || {
             let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                export(&registry, &source, &edits, &AtomicBool::new(false))
+                let cancel = AtomicBool::new(false);
+                match &photo {
+                    Photo::File(source) => export(&registry, source, &edits, &cancel),
+                    Photo::Library(item) => {
+                        export_from_library(&registry, item, &edits, &library_exports, &cancel)
+                    }
+                }
             }));
             let result = match result {
                 Ok(result) => result.map_err(|error| error.to_string()),
-                Err(_) => Err(format!("{} could not be processed", source.display())),
+                Err(_) => Err(format!("{} could not be processed", photo.name())),
             };
             let _ = sender.send(result);
             wake();
@@ -90,9 +98,15 @@ mod tests {
         let (woke, wakes) = mpsc::channel();
         for source in [good, dir.path().join("missing.png")] {
             let woke = woke.clone();
-            exports.start(registry.clone(), source, EditStack::default(), move || {
-                let _ = woke.send(());
-            });
+            exports.start(
+                registry.clone(),
+                source.into(),
+                EditStack::default(),
+                dir.path().join("library"),
+                move || {
+                    let _ = woke.send(());
+                },
+            );
         }
         for _ in 0..2 {
             wakes.recv_timeout(Duration::from_secs(10)).unwrap();

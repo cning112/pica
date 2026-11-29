@@ -3,6 +3,7 @@
 //! The pixel maths here must match the image shader: crop, then rotate, then
 //! exposure and contrast in linear light. The GPU self-test compares the two.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -13,10 +14,13 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use rayon::prelude::*;
 
+use crate::description;
 use crate::error::{check_cancelled, PicaError, Result};
-use crate::formats::{extension_of, require_decoder, DecoderRegistry};
+use crate::formats::{extension_of, require_decoder, DecodedFrame, DecoderRegistry};
 use crate::image_buf::ImageBuf;
-use crate::metadata::{build_app1_segment, exif_for_export, read_jpeg_exif_payload};
+use crate::metadata::{build_app1_segment, exif_for_export, read_exif_payload};
+use crate::photo::LibraryItem;
+use crate::protect::check_writable_beside;
 use crate::sidecar::EditStack;
 
 pub const JPEG_QUALITY: u8 = 92;
@@ -31,24 +35,77 @@ pub fn export(
     edits: &EditStack,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
+    check_writable_beside(source)?;
     let frame = require_decoder(registry, source)?.decode_full(source, cancel)?;
+    // Photographs are written as JPEG; everything else keeps every pixel.
+    let jpeg = matches!(
+        extension_of(source).as_deref(),
+        Some("jpg" | "jpeg" | "jpe" | "jfif" | "heic" | "heif")
+    );
+    let (exif, description) = if jpeg {
+        (
+            read_exif_payload(source)?,
+            description::from_jpeg_file(source)?,
+        )
+    } else {
+        (None, Vec::new())
+    };
+    let bytes = render(frame, edits, jpeg, exif, &description, cancel)?;
+    let folder = source.parent().unwrap_or(Path::new(""));
+    let stem = source.file_stem().unwrap_or_default();
+    write_new(folder, stem, if jpeg { "jpg" } else { "png" }, &bytes)
+}
+
+/// Writes a library picture with `edits` applied into `folder`, creating it if
+/// need be. Existing files are never replaced.
+pub fn export_from_library(
+    registry: &DecoderRegistry,
+    item: &LibraryItem,
+    edits: &EditStack,
+    folder: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    let library = registry
+        .library()
+        .ok_or_else(|| PicaError::Library("there is no photo library".to_string()))?;
+    let original = library.original(item, cancel)?;
+    let bytes = render(
+        original.frame,
+        edits,
+        true,
+        original.exif,
+        &original.description,
+        cancel,
+    )?;
+    // A name from the library must stay a single file name.
+    let stem = original.file_stem.replace(['/', '\\', ':'], "-");
+    // Before anything is created, folders included.
+    check_writable_beside(&folder.join(&stem))?;
+    fs::create_dir_all(folder).map_err(|e| PicaError::io(folder, e))?;
+    write_new(folder, stem.as_ref(), "jpg", &bytes)
+}
+
+/// The bytes of the edited copy.
+fn render(
+    frame: DecodedFrame,
+    edits: &EditStack,
+    jpeg: bool,
+    exif: Option<Vec<u8>>,
+    description: &[Vec<u8>],
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
     let image = ImageBuf::from_rgba8(frame.width, frame.height, frame.pixels_rgba8)?;
     let image = bake(image, edits);
     check_cancelled(cancel)?;
-
-    let jpeg = matches!(
-        extension_of(source).as_deref(),
-        Some("jpg" | "jpeg" | "jpe" | "jfif")
-    );
     let bytes = if jpeg {
-        let exif = read_jpeg_exif_payload(source)?
-            .and_then(|tiff| exif_for_export(&tiff, image.dimensions(), !edits.crop.is_full()));
-        encode_jpeg(&image, exif.as_deref())?
+        let exif =
+            exif.and_then(|tiff| exif_for_export(&tiff, image.dimensions(), !edits.crop.is_full()));
+        encode_jpeg(&image, exif.as_deref(), description)?
     } else {
         encode_png(&image)?
     };
     check_cancelled(cancel)?;
-    write_new(source, if jpeg { "jpg" } else { "png" }, &bytes)
+    Ok(bytes)
 }
 
 /// Applies the edit stack to a display-oriented sRGB image.
@@ -107,7 +164,7 @@ fn tone_table(exposure_ev: f32, contrast: f32) -> [u8; 256] {
     })
 }
 
-fn encode_jpeg(image: &ImageBuf, exif: Option<&[u8]>) -> Result<Vec<u8>> {
+fn encode_jpeg(image: &ImageBuf, exif: Option<&[u8]>, description: &[Vec<u8>]) -> Result<Vec<u8>> {
     let (width, height) = image.dimensions();
     let rgb: Vec<u8> = image
         .rgba8()
@@ -121,10 +178,12 @@ fn encode_jpeg(image: &ImageBuf, exif: Option<&[u8]>) -> Result<Vec<u8>> {
         .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
         .map_err(|e| PicaError::Invalid(format!("could not encode JPEG: {e}")))?;
     let mut out = out.into_inner();
-    if let Some(tiff) = exif {
-        // Directly after the start-of-image marker, where EXIF belongs.
-        out.splice(2..2, build_app1_segment(tiff));
-    }
+    // Directly after the start-of-image marker, EXIF first, as it belongs.
+    let mut header = exif.map(build_app1_segment).unwrap_or_default();
+    description
+        .iter()
+        .for_each(|segment| header.extend_from_slice(segment));
+    out.splice(2..2, header);
     Ok(out)
 }
 
@@ -137,18 +196,18 @@ fn encode_png(image: &ImageBuf) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Claims an unused `name-edited[-n].ext` beside `source`, then fills it
+/// Claims an unused `stem-edited[-n].ext` in `folder`, then fills it
 /// atomically.
-fn write_new(source: &Path, extension: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let mut stem = source.file_stem().unwrap_or_default().to_os_string();
-    stem.push("-edited");
+fn write_new(folder: &Path, stem: &OsStr, extension: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let mut base = stem.to_os_string();
+    base.push("-edited");
     for copy in 1..=MAX_COPIES {
-        let mut name = stem.clone();
+        let mut name = base.clone();
         if copy > 1 {
             name.push(format!("-{copy}"));
         }
         name.push(format!(".{extension}"));
-        let target = source.with_file_name(name);
+        let target = folder.join(name);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -178,7 +237,7 @@ fn write_new(source: &Path, extension: &str, bytes: &[u8]) -> Result<PathBuf> {
     }
     Err(PicaError::Invalid(format!(
         "{} already has {MAX_COPIES} edited copies",
-        source.display()
+        stem.to_string_lossy()
     )))
 }
 

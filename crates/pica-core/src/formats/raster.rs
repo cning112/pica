@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 use super::{check_size, DecodedFrame, FormatDecoder, Probe, MAX_DECODE_PIXELS};
+use crate::budget::PixelBudget;
 use crate::error::{check_cancelled, PicaError, Result};
 use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
@@ -47,6 +48,8 @@ fn decode(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result<Deco
         .map_or(1, |orientation| u16::from(orientation.to_exif()));
     let icc = decoder.icc_profile().ok().flatten();
     let (source_width, source_height) = decoder.dimensions();
+    // Held until the picture has been reduced to what is wanted (ADR-0028).
+    let _room = PixelBudget::shared().reserve(source_width, source_height, cancel)?;
 
     let pixels = DynamicImage::from_decoder(decoder)
         .map_err(|e| PicaError::decode(path, e))?

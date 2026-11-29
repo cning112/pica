@@ -1,0 +1,38 @@
+name: Release
+
+# A tag such as v0.1.0 drafts a release for a person to check and publish
+# (ADR-0030).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mac:
+    name: Draft a release with the macOS app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that the tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+      - run: rustup toolchain install
+      - run: rustup target add x86_64-apple-darwin
+      - run: cargo test --workspace --locked
+      - run: ./scripts/bundle-macos.sh --universal
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" target/Pica-macos-universal.zip
+          --draft --verify-tag --title "Pica $GITHUB_REF_NAME"
+          --notes-file docs/release-notes.md
