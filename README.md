@@ -1,5 +1,7 @@
 # Pica
 
+[![CI](https://github.com/cning112/pica/actions/workflows/ci.yml/badge.svg)](https://github.com/cning112/pica/actions/workflows/ci.yml)
+
 A fast, colour-managed desktop photo viewer for local folders, written in Rust.
 
 Pica is a clean-room take on the workflow of Google's Picasa: point it at a folder and
@@ -9,24 +11,28 @@ never rewritten. It contains no code or assets from Picasa.
 ![Pica showing a test image](docs/screenshot.png)
 
 > **Status: early development.** The viewer and basic adjustments work. It has been
-> developed and tested on macOS (Apple Silicon) only, there are no prebuilt downloads
-> yet, and JPEG is the only supported format.
+> developed and tested on macOS (Apple Silicon); there are no prebuilt downloads yet.
 
 ## Features
 
 * **Fast folder browsing.** The current photo and two on each side are decoded and uploaded
   ahead of time. An embedded thumbnail appears first, then a version sized for the window;
   full resolution is decoded only when you zoom in.
+* **Common formats.** JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, with transparency
+  shown over a checkerboard. JPEG is the fastest, since it can be decoded at reduced size.
 * **Correct colour and geometry.** Embedded ICC profiles (such as Display P3) are converted
   to sRGB, adjustments run in linear light, and all eight EXIF orientations are honoured.
 * **Non-destructive edits.** Exposure, contrast and rotation are saved next to the photo in
-  `photo.jpg.sidecar.json`, written atomically. Your JPEG is never modified.
-* **Capped caches.** Decoded images are cached up to 512 MB and GPU textures up to 256 MB,
-  and files over 120 megapixels are refused.
+  `photo.jpg.sidecar.json`, written atomically. Your photo is never modified.
+* **Export.** `Cmd`/`Ctrl` + `E` writes `photo-edited.jpg` (or `.png`) beside the original
+  with the edits applied, keeping EXIF data for JPEGs. Nothing is overwritten.
+* **Robust against bad files.** A corrupt file shows an error without stopping the viewer.
+  Decodes over 120 megapixels and files over 250 megapixels are refused.
+* **Capped caches.** Decoded images are cached up to 512 MB and GPU textures up to 256 MB.
 
 ## Install
 
-You need a stable [Rust toolchain](https://rustup.rs) and a GPU that supports Metal,
+You need [Rust](https://rustup.rs) 1.95 or newer and a GPU that supports Metal,
 Vulkan or DirectX 12.
 
 ```bash
@@ -59,6 +65,7 @@ Starting `pica` without a path opens an empty window; drag a file or folder onto
 | `[` / `]` | exposure −/+ (0.1 EV) |
 | `,` / `.` | contrast −/+ |
 | `0` | reset all adjustments |
+| `Cmd`/`Ctrl` + `E` | export an edited copy |
 | `F11` | fullscreen |
 | `Esc`, `Cmd`/`Ctrl` + `Q` or `W` | quit |
 | `Cmd`/`Ctrl` + `M` | minimise |
@@ -68,8 +75,8 @@ Exposure, contrast and rotation controls are also in the bottom-right panel.
 
 ## Not there yet
 
-Other formats (PNG, WebP, HEIC, RAW), a thumbnail grid and library, crop handles (the
-data model and renderer already support crop), exporting edited copies, wide-gamut output,
+HEIC, AVIF and camera RAW, a thumbnail grid and library, crop handles (the
+data model, renderer and export already support crop), wide-gamut output,
 and packaged releases. [HANDOFF.md](HANDOFF.md) tracks the plan.
 
 ## Development
@@ -89,8 +96,9 @@ PICA_SMOKE_MS=3000 PICA_SCREENSHOT=ui.png \
   cargo run -p pica -- samples/gradient.jpg                   # real window, then exits
 ```
 
-The self-test drives the real shader and asserts that exposure brightens the frame and
-that rotation and crop match a CPU reference pixel for pixel.
+The self-test drives the real shader and asserts that exposure brightens the frame, that
+rotation and crop match a CPU reference pixel for pixel, and that exported pixels match
+what the shader draws.
 
 | Path | Contents |
 |---|---|

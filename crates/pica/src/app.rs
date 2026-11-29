@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::exports::Exports;
 use crate::gallery::Gallery;
 use crate::gpu::{Gpu, ImageRenderer, TextureCache};
 use crate::prefetch::{self, CachedCopy};
@@ -29,6 +30,8 @@ const SIDECAR_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_TTL: Duration = Duration::from_secs(6);
 /// Re-plan prefetch this long after the last resize event.
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+/// Size of a new window, in logical pixels.
+const DEFAULT_WINDOW: LogicalSize<f64> = LogicalSize::new(1280.0, 860.0);
 
 const ACCENT: Color32 = Color32::from_rgb(242, 185, 92);
 const MUTED: Color32 = Color32::from_rgb(150, 150, 160);
@@ -37,6 +40,10 @@ const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 18, 235);
 #[derive(Debug, Clone, Copy)]
 pub enum UserEvent {
     DecodeReady,
+    /// A sidecar write failed on the writer thread.
+    SaveFailed,
+    /// An export thread has a result to collect.
+    ExportFinished,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,6 +117,9 @@ pub struct PicaApp {
     /// The current image's fit specification as of the last prefetch plan, so an
     /// edit re-plans only when it changes how many pixels the view needs.
     planned_fit: Option<(u64, FitSpec)>,
+    /// Physical size assumed for the window until the surface exists.
+    expected_viewport: (u32, u32),
+    exports: Exports,
 }
 
 impl PicaApp {
@@ -130,6 +140,14 @@ impl PicaApp {
             }
         }
 
+        let save_failed = proxy.clone();
+        let edit_session = EditSession::with_waker(
+            SIDECAR_DEBOUNCE,
+            Arc::new(move || {
+                let _ = save_failed.send_event(UserEvent::SaveFailed);
+            }),
+        );
+
         Self {
             proxy,
             window: None,
@@ -145,7 +163,7 @@ impl PicaApp {
             textures: TextureCache::with_default_budget(),
             display: None,
             view: ViewState::default(),
-            edit_session: EditSession::new(SIDECAR_DEBOUNCE),
+            edit_session,
             cursor: None,
             modifiers: ModifiersState::empty(),
             last_click: None,
@@ -165,6 +183,23 @@ impl PicaApp {
             retry_render_at: None,
             resize_settle_at: None,
             planned_fit: None,
+            expected_viewport: (1, 1),
+            exports: Exports::default(),
+        }
+    }
+
+    /// Starts decoding the first image before the window exists, which is the
+    /// slow part of launch (ADR-0007).
+    fn start_decoding(&mut self, scale_factor: f64) {
+        let proxy = self.proxy.clone();
+        let wake = Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::DecodeReady);
+        });
+        self.decode = Some(DecodeService::new(self.registry.clone(), None, wake));
+        self.expected_viewport = DEFAULT_WINDOW.to_physical::<u32>(scale_factor).into();
+        if !self.gallery.is_empty() {
+            self.load_edits_for_current();
+            self.request_prefetch();
         }
     }
 
@@ -181,12 +216,6 @@ impl PicaApp {
             None,
         );
 
-        let proxy = self.proxy.clone();
-        let wake = Arc::new(move || {
-            let _ = proxy.send_event(UserEvent::DecodeReady);
-        });
-        let decode = DecodeService::new(self.registry.clone(), None, wake);
-
         if self.smoke_deadline.is_some() {
             // Headless verification still needs a visible drawable; make the
             // throwaway smoke window unmissable and focused.
@@ -198,11 +227,10 @@ impl PicaApp {
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
         self.egui_renderer = Some(egui_renderer);
-        self.decode = Some(decode);
 
         if !self.gallery.is_empty() {
-            self.load_edits_for_current();
             self.ensure_display();
+            // The surface may differ from the size the first plan assumed.
             self.request_prefetch();
         }
         window.request_redraw();
@@ -335,7 +363,7 @@ impl PicaApp {
             return;
         };
         self.planned_fit = Some((current, self.fit_for(current)));
-        let window = self.gallery.window_ids(prefetch::WINDOW_RADIUS);
+        let window = self.gallery.prefetch_window();
         if let Some(decode) = &self.decode {
             decode.cancel_except(&window);
         }
@@ -390,8 +418,8 @@ impl PicaApp {
             .path_at(file_id)
             .map(|path| self.edit_session.stack_for(path))
             .unwrap_or_default();
-        let (width, height) = self.gpu.as_ref().map(Gpu::screen_size).unwrap_or((1, 1));
-        FitSpec::new(width, height, &edits)
+        let viewport = self.viewport();
+        FitSpec::new(viewport.width() as u32, viewport.height() as u32, &edits)
     }
 
     /// Full resolution is only worth decoding once the user zooms past fit.
@@ -419,6 +447,10 @@ impl PicaApp {
     }
 
     fn drain_decode_results(&mut self) {
+        // Results that arrive before the renderer exists stay queued.
+        if self.renderer.is_none() {
+            return;
+        }
         let events = self
             .decode
             .as_ref()
@@ -435,10 +467,7 @@ impl PicaApp {
         }
         let file_id = event.task.file_id;
         let level = event.task.level;
-        if !self
-            .gallery
-            .neighbours_in_window(file_id, prefetch::WINDOW_RADIUS)
-        {
+        if !self.gallery.prefetch_window().contains(&file_id) {
             return;
         }
 
@@ -507,6 +536,41 @@ impl PicaApp {
         self.request_redraw();
     }
 
+    fn report_save_failures(&mut self) {
+        for failure in self.edit_session.take_failures() {
+            self.show_error(format!(
+                "Edits to {} were not saved: {}",
+                file_name(&failure.image),
+                failure.message
+            ));
+        }
+    }
+
+    /// Writes an edited copy of the current image on a background thread.
+    fn start_export(&mut self) {
+        let Some(source) = self.gallery.current().map(Path::to_path_buf) else {
+            return;
+        };
+        let edits = self.edit_session.stack().clone();
+        let proxy = self.proxy.clone();
+        let wake = move || {
+            let _ = proxy.send_event(UserEvent::ExportFinished);
+        };
+        let status = format!("Exporting {}…", file_name(&source));
+        self.exports
+            .start(self.registry.clone(), source, edits, wake);
+        self.set_status(status);
+    }
+
+    fn report_exports(&mut self) {
+        for result in self.exports.finished() {
+            match result {
+                Ok(path) => self.set_status(format!("Exported {}", file_name(&path))),
+                Err(message) => self.show_error(format!("Export failed: {message}")),
+            }
+        }
+    }
+
     fn persist_edits_now(&mut self) {
         self.edit_session.flush_now();
     }
@@ -535,7 +599,12 @@ impl PicaApp {
     }
 
     fn viewport(&self) -> Rect {
-        let (width, height) = self.gpu.as_ref().map(Gpu::screen_size).unwrap_or((1, 1));
+        // Before the surface exists, plan for the window we are about to open.
+        let (width, height) = self
+            .gpu
+            .as_ref()
+            .map(Gpu::screen_size)
+            .unwrap_or(self.expected_viewport);
         Rect::from_min_size(Pos2::ZERO, Vec2::new(width as f32, height as f32))
     }
 
@@ -800,6 +869,7 @@ impl PicaApp {
         let screen = ctx.viewport_rect();
         let mut edited = false;
         let mut rotated = 0;
+        let mut export = false;
 
         let title = self
             .gallery
@@ -954,6 +1024,10 @@ impl PicaApp {
                                 *self.edit_session.stack_mut() = EditStack::default();
                                 edited = true;
                             }
+                            export = ui
+                                .button("Export")
+                                .on_hover_text("Save an edited copy (Cmd/Ctrl+E)")
+                                .clicked();
                         });
                     });
             });
@@ -969,7 +1043,7 @@ impl PicaApp {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(
-                                "Left/Right navigate · scroll zoom · drag pan · F fit · 1:1 · R rotate · [ ] exposure · , . contrast · 0 reset · Esc quit",
+                                "Left/Right navigate · scroll zoom · drag pan · F fit · 1:1 · R rotate · [ ] exposure · , . contrast · 0 reset · Cmd/Ctrl+E export · Esc quit",
                             )
                             .size(11.0)
                             .color(MUTED),
@@ -1006,6 +1080,9 @@ impl PicaApp {
         if edited {
             self.mark_edited();
         }
+        if export {
+            self.start_export();
+        }
     }
 
     fn handle_key(&mut self, window: &Window, event: &winit::event::KeyEvent) {
@@ -1020,6 +1097,13 @@ impl PicaApp {
         }
         if cmd && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("m")) {
             window.set_minimized(true);
+            return;
+        }
+        if cmd && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("e")) {
+            // Auto-repeat would queue a copy per tick.
+            if !event.repeat {
+                self.start_export();
+            }
             return;
         }
 
@@ -1140,8 +1224,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             .with_decorations(false)
             .with_resizable(true)
             .with_theme(Some(winit::window::Theme::Dark))
-            .with_inner_size(LogicalSize::new(1280.0, 860.0))
+            .with_inner_size(DEFAULT_WINDOW)
             .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+
+        // If no monitor is reported, assume a dense one: asking for too many
+        // pixels costs less than decoding twice.
+        let scale_factor = event_loop
+            .primary_monitor()
+            .map_or(2.0, |monitor| monitor.scale_factor());
+        self.start_decoding(scale_factor);
 
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
@@ -1159,8 +1250,12 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
-        self.drain_decode_results();
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::DecodeReady => self.drain_decode_results(),
+            UserEvent::SaveFailed => self.report_save_failures(),
+            UserEvent::ExportFinished => self.report_exports(),
+        }
         self.request_redraw();
     }
 
@@ -1381,11 +1476,20 @@ impl ApplicationHandler<UserEvent> for PicaApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // An export cut off half way would leave an empty file behind.
+        self.exports.wait();
         self.edit_session.shutdown();
         if let Some(decode) = self.decode.as_mut() {
             decode.shutdown();
         }
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn copy_of(level: DecodeLevel, frame: &DecodedFrame) -> CachedCopy {
@@ -1530,7 +1634,7 @@ fn save_screenshot(
     for row in 0..height {
         let start = (row * row_bytes) as usize;
         let end = start + (width * 4) as usize;
-        for px in mapped[start..end].chunks_exact(4) {
+        for px in mapped[start..end].as_chunks::<4>().0 {
             if swap_red_blue {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             } else {

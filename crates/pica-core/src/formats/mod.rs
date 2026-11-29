@@ -1,10 +1,11 @@
 //! Format decoders behind a single trait.
 //!
-//! Phase 1 ships JPEG. The trait deliberately exposes three decode entry points
-//! (fast preview, viewport-scaled, full) so HEIC/AVIF/RAW decoders can be added
-//! without the app learning anything new.
+//! JPEG has its own pipeline; other raster formats share one. The trait exposes
+//! three decode entry points (fast preview, viewport-scaled, full) so HEIC,
+//! AVIF or RAW decoders can be added without the app learning anything new.
 
 mod jpeg;
+mod raster;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -15,6 +16,20 @@ use crate::image_buf::ImageBuf;
 use crate::metadata::ExifInfo;
 
 pub use jpeg::JpegFormat;
+pub use raster::RasterFormat;
+
+/// Largest frame that will be allocated.
+const MAX_DECODE_PIXELS: u64 = 120_000_000;
+
+fn check_size(width: u32, height: u32, limit: u64) -> Result<()> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > limit {
+        return Err(PicaError::Invalid(format!(
+            "refusing to decode {width}x{height} ({pixels} px, limit {limit})"
+        )));
+    }
+    Ok(())
+}
 
 /// Header-only information, cheap enough to gather while scanning a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +102,7 @@ pub trait FormatDecoder: Send + Sync {
 
     /// Level 0: the cheapest acceptable pixels. May use an embedded EXIF
     /// thumbnail, and may fall back to a tiny scaled decode. `Ok(None)` means
-    /// this format has no preview path at all.
+    /// nothing is cheaper than the scaled decode, so no preview is delivered.
     fn decode_fast_preview(&self, path: &Path, cancel: &AtomicBool)
         -> Result<Option<DecodedFrame>>;
 
@@ -119,7 +134,7 @@ impl Default for DecoderRegistry {
 impl DecoderRegistry {
     pub fn new_default() -> Self {
         Self {
-            decoders: vec![Box::new(JpegFormat)],
+            decoders: vec![Box::new(JpegFormat), Box::new(RasterFormat)],
         }
     }
 
@@ -215,11 +230,14 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_recognises_jpeg_only_for_now() {
+    fn default_registry_recognises_jpeg_and_raster_formats() {
         let registry = DecoderRegistry::new_default();
-        assert!(registry.supports(Path::new("a.jpg")));
-        assert!(registry.supports(Path::new("a.JPEG")));
-        assert!(!registry.supports(Path::new("a.png")));
+        for name in [
+            "a.jpg", "a.JPEG", "a.png", "a.gif", "a.webp", "a.Tif", "a.bmp",
+        ] {
+            assert!(registry.supports(Path::new(name)), "{name}");
+        }
+        assert!(!registry.supports(Path::new("a.heic")));
         assert!(registry.supported_extensions().contains(&"jpg".to_string()));
     }
 }

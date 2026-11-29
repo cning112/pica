@@ -4,9 +4,15 @@
 //! alpha, row-major) so every later stage — colour management, GPU upload,
 //! thumbnail encoding — only has one representation to understand.
 
+use rayon::prelude::*;
+
 use crate::error::{PicaError, Result};
 
 pub const CHANNELS: usize = 4;
+/// Pixels handed to a thread at a time by the per-pixel stages (ADR-0005).
+const PARALLEL_PIXELS: usize = 64 * 1024;
+/// Edge of the square tiles `oriented` works in.
+const TILE: usize = 64;
 
 /// A decoded, tightly packed RGBA8 image.
 #[derive(Clone, PartialEq, Eq)]
@@ -64,10 +70,16 @@ impl ImageBuf {
                 px * 3
             )));
         }
-        let mut rgba8 = Vec::with_capacity(px * 4);
-        for chunk in rgb8.chunks_exact(3) {
-            rgba8.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-        }
+        let mut rgba8 = vec![255u8; px * 4];
+        rgba8
+            .par_chunks_mut(PARALLEL_PIXELS * 4)
+            .zip(rgb8.par_chunks(PARALLEL_PIXELS * 3))
+            .for_each(|(out, input)| {
+                let out = out.as_chunks_mut::<4>().0;
+                for (to, from) in out.iter_mut().zip(input.as_chunks::<3>().0) {
+                    to[..3].copy_from_slice(from);
+                }
+            });
         Self::from_rgba8(width, height, rgba8)
     }
 
@@ -158,24 +170,106 @@ impl ImageBuf {
             (src_w, src_h)
         };
 
-        let mut out = vec![0u8; self.rgba8.len()];
-        for y in 0..dst_h {
-            for x in 0..dst_w {
-                let (sx, sy) = match orientation {
-                    2 => (src_w - 1 - x, y),             // mirror horizontal
-                    3 => (src_w - 1 - x, src_h - 1 - y), // rotate 180
-                    4 => (x, src_h - 1 - y),             // mirror vertical
-                    5 => (y, x),                         // transpose
-                    6 => (y, src_h - 1 - x),             // rotate 90° CW
-                    7 => (src_w - 1 - y, src_h - 1 - x), // transverse
-                    8 => (src_w - 1 - y, x),             // rotate 90° CCW
-                    _ => unreachable!("orientation filtered above"),
-                };
-                let src = (sy as usize * src_w as usize + sx as usize) * CHANNELS;
-                let dst = (y as usize * dst_w as usize + x as usize) * CHANNELS;
-                out[dst..dst + CHANNELS].copy_from_slice(&self.rgba8[src..src + CHANNELS]);
-            }
+        let src = &self.rgba8;
+        let mut out = vec![0u8; src.len()];
+        let row_bytes = dst_w as usize * CHANNELS;
+        // Bands of rows run in parallel; within a band the work goes tile by
+        // tile, so quarter turns (which read the source column-wise) stay in
+        // cache.
+        out.par_chunks_mut(row_bytes.max(1) * TILE)
+            .enumerate()
+            .for_each(|(band, rows)| {
+                let top = (band * TILE) as u32;
+                for left in (0..dst_w).step_by(TILE) {
+                    let right = dst_w.min(left + TILE as u32);
+                    for (offset, row) in rows.chunks_exact_mut(row_bytes).enumerate() {
+                        let y = top + offset as u32;
+                        for x in left..right {
+                            let (sx, sy) = match orientation {
+                                2 => (src_w - 1 - x, y),             // mirror horizontal
+                                3 => (src_w - 1 - x, src_h - 1 - y), // rotate 180
+                                4 => (x, src_h - 1 - y),             // mirror vertical
+                                5 => (y, x),                         // transpose
+                                6 => (y, src_h - 1 - x),             // rotate 90° CW
+                                7 => (src_w - 1 - y, src_h - 1 - x), // transverse
+                                8 => (src_w - 1 - y, x),             // rotate 90° CCW
+                                _ => unreachable!("orientation filtered above"),
+                            };
+                            let from = (sy as usize * src_w as usize + sx as usize) * CHANNELS;
+                            let to = x as usize * CHANNELS;
+                            row[to..to + CHANNELS].copy_from_slice(&src[from..from + CHANNELS]);
+                        }
+                    }
+                }
+            });
+
+        Self {
+            width: dst_w,
+            height: dst_h,
+            rgba8: out,
         }
+    }
+
+    /// The `width` × `height` region starting at `(x, y)`, clipped to the image.
+    pub fn cropped(self, x: u32, y: u32, width: u32, height: u32) -> Self {
+        let (src_w, src_h) = self.dimensions();
+        let x = x.min(src_w);
+        let y = y.min(src_h);
+        let (width, height) = (width.min(src_w - x), height.min(src_h - y));
+        if (width, height) == (src_w, src_h) {
+            return self;
+        }
+        let stride = self.stride();
+        let row_bytes = width as usize * CHANNELS;
+        let mut out = Vec::with_capacity(row_bytes * height as usize);
+        for row in y..y + height {
+            let from = row as usize * stride + x as usize * CHANNELS;
+            out.extend_from_slice(&self.rgba8[from..from + row_bytes]);
+        }
+        Self {
+            width,
+            height,
+            rgba8: out,
+        }
+    }
+
+    /// Shrinks by a whole factor, averaging each `factor` × `factor` block (less
+    /// at the right and bottom edges). The result is `ceil(side / factor)` on
+    /// each side. Colour is weighted by alpha, so hidden colour under
+    /// transparent pixels does not bleed in.
+    pub fn reduced(self, factor: u32) -> Self {
+        if factor <= 1 {
+            return self;
+        }
+        let (src_w, src_h) = self.dimensions();
+        let (dst_w, dst_h) = (src_w.div_ceil(factor), src_h.div_ceil(factor));
+        let src = &self.rgba8;
+        let mut out = vec![0u8; dst_w as usize * dst_h as usize * CHANNELS];
+        out.par_chunks_mut((dst_w as usize * CHANNELS).max(1))
+            .enumerate()
+            .for_each(|(row, pixels)| {
+                let top = row as u32 * factor;
+                for (column, pixel) in pixels.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+                    let left = column as u32 * factor;
+                    let (mut colour, mut alpha, mut count) = ([0u32; 3], 0u32, 0u32);
+                    for y in top..src_h.min(top + factor) {
+                        for x in left..src_w.min(left + factor) {
+                            let at = (y as usize * src_w as usize + x as usize) * CHANNELS;
+                            let a = u32::from(src[at + 3]);
+                            for (sum, value) in colour.iter_mut().zip(&src[at..at + 3]) {
+                                *sum += u32::from(*value) * a;
+                            }
+                            alpha += a;
+                            count += 1;
+                        }
+                    }
+                    // A fully transparent block has no colour to keep.
+                    for (to, sum) in pixel.iter_mut().zip(colour) {
+                        *to = (sum + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+                    }
+                    pixel[3] = ((alpha + count / 2) / count.max(1)) as u8;
+                }
+            });
 
         Self {
             width: dst_w,
@@ -273,7 +367,12 @@ mod tests {
     }
 
     fn reds(img: &ImageBuf) -> Vec<u8> {
-        img.rgba8().chunks_exact(4).map(|p| p[0]).collect()
+        img.rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect()
     }
 
     #[test]
@@ -333,6 +432,64 @@ mod tests {
         let out = marker_image().oriented(7);
         assert_eq!(out.dimensions(), (3, 2));
         assert_eq!(reds(&out), vec![5, 3, 1, 4, 2, 0]);
+    }
+
+    /// A source whose every pixel encodes its own coordinates.
+    fn coordinate_image(width: u32, height: u32) -> ImageBuf {
+        let data = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    [x as u8, y as u8, (x >> 8) as u8 | (y >> 8 << 4) as u8, 255]
+                })
+            })
+            .collect();
+        ImageBuf::from_rgba8(width, height, data).unwrap()
+    }
+
+    #[test]
+    fn large_images_are_oriented_correctly_across_tiles_and_threads() {
+        // Neither side is a multiple of the tile size.
+        let (w, h) = (517u32, 389u32);
+        let source = coordinate_image(w, h);
+        for orientation in 2..=8u16 {
+            let out = source.clone().oriented(orientation);
+            let (dw, dh) = out.dimensions();
+            assert_eq!((dw, dh), if orientation >= 5 { (h, w) } else { (w, h) });
+            for y in 0..dh {
+                for x in 0..dw {
+                    let from = match orientation {
+                        2 => (w - 1 - x, y),
+                        3 => (w - 1 - x, h - 1 - y),
+                        4 => (x, h - 1 - y),
+                        5 => (y, x),
+                        6 => (y, h - 1 - x),
+                        7 => (w - 1 - y, h - 1 - x),
+                        _ => (w - 1 - y, x),
+                    };
+                    assert_eq!(
+                        out.pixel(x, y),
+                        source.pixel(from.0, from.1),
+                        "orientation {orientation} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_rgb_buffers_expand_to_opaque_rgba() {
+        let (w, h) = (700u32, 301u32);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 251) as u8).collect();
+        let image = ImageBuf::from_rgb8(w, h, &rgb).unwrap();
+        for (rgba, rgb) in image
+            .rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgb.as_chunks::<3>().0)
+        {
+            assert_eq!(rgba, &[rgb[0], rgb[1], rgb[2], 255]);
+        }
     }
 
     #[test]

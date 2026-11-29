@@ -183,6 +183,41 @@ fn fit_decode_grows_when_the_image_is_cropped() {
     assert_eq!(decoded_size(&fixture, (400, 200), &edits), (400, 800));
 }
 
+/// A small JPEG whose frame header claims to be `width` × `height`.
+fn lying_jpeg(width: u16, height: u16) -> Fixture {
+    let mut jpeg = encode_jpeg(8, 8, &[[90, 160, 210]; 64]);
+    let sof = jpeg
+        .windows(2)
+        .position(|w| w == [0xFF, 0xC0])
+        .expect("baseline frame header");
+    // marker (2), length (2), precision (1), height (2), width (2)
+    jpeg[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+    jpeg[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+    write_fixture("huge.jpg", &jpeg)
+}
+
+#[test]
+fn absurd_stored_dimensions_are_refused_even_for_a_tiny_target() {
+    let fixture = lying_jpeg(20_000, 20_000);
+    let error = JpegFormat
+        .decode_scaled(&fixture.path, DecodeTarget::LongEdge(320), &false.into())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("refusing"), "{error}");
+}
+
+#[test]
+fn truncated_files_never_panic() {
+    let whole = encode_jpeg(64, 48, &vec![[90, 160, 210]; 64 * 48]);
+    for length in (0..whole.len()).step_by(7) {
+        let fixture = write_fixture("cut.jpg", &whole[..length]);
+        // Either outcome is fine; returning at all is the assertion.
+        let _ = JpegFormat.decode_full(&fixture.path, &false.into());
+        let _ = JpegFormat.decode_fast_preview(&fixture.path, &false.into());
+        let _ = JpegFormat.probe(&fixture.path);
+    }
+}
+
 #[test]
 fn fast_preview_uses_exif_thumbnail_when_orientation_matches() {
     // 3x1 thumbnail: red, green, blue.

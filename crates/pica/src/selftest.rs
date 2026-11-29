@@ -11,8 +11,8 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Context, Result};
 use pica_core::decode::DecodeLevel;
-use pica_core::DecodeTarget;
-use pica_core::{CropRect, DecoderRegistry};
+use pica_core::export::bake;
+use pica_core::{CropRect, DecodeTarget, DecoderRegistry, EditStack, ImageBuf};
 
 use crate::gpu::ImageRenderer;
 
@@ -123,17 +123,67 @@ pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
 
     // Rotation is a pure UV transform: rotating a 90° step must be pixel-exact
     // (within linear-sampling rounding) against the CPU-rotated coordinate map.
-    let rotation_diff = max_rotation_diff(&identity, w, h, &rotated);
+    // Only opaque pixels are compared: the checkerboard behind transparent ones
+    // is fixed to the screen and rightly does not rotate.
+    let source = &frame.pixels_rgba8;
+    let rotation_diff = max_rotation_diff(source, &identity, w, h, &rotated);
     println!("rotation max channel difference: {rotation_diff}");
     if rotation_diff > 4 {
         bail!("90° rotation shader deviates from the expected mapping (max {rotation_diff})");
     }
 
     // A 50% crop rendered at half size is a 1:1 texel mapping.
-    let crop_diff = max_crop_diff(&identity, w, h, &cropped);
+    let crop_diff = max_crop_diff(source, &identity, w, h, &cropped);
     println!("crop max channel difference: {crop_diff}");
     if crop_diff > 4 {
         bail!("crop shader deviates from the expected mapping (max {crop_diff})");
+    }
+
+    // Every edit at once: what the shader shows must be what export writes
+    // (ADR-0009). The crop covers whole texels so the mapping is 1:1.
+    let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+    let edits = EditStack {
+        crop: CropRect {
+            x: (w / 4) as f32 / w as f32,
+            y: (h / 4) as f32 / h as f32,
+            width: cw as f32 / w as f32,
+            height: ch as f32 / h as f32,
+        },
+        rotation_quarters: 1,
+        exposure_ev: 0.7,
+        contrast: 1.3,
+        ..Default::default()
+    };
+    let baked = bake(
+        ImageBuf::from_rgba8(w, h, frame.pixels_rgba8.clone())?,
+        &edits,
+    );
+    let (bw, bh) = baked.dimensions();
+    let shown = render_frame(
+        &device,
+        &queue,
+        &renderer,
+        &frame,
+        bw,
+        bh,
+        edits.rotation_quarters,
+        edits.crop,
+        edits.exposure_ev,
+        edits.contrast,
+    )?;
+    let export_diff = baked
+        .rgba8()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(shown.as_chunks::<4>().0)
+        .filter(|(exported, _)| exported[3] == 255)
+        .flat_map(|(exported, screen)| (0..3).map(move |c| exported[c].abs_diff(screen[c])))
+        .max()
+        .unwrap_or(0);
+    println!("export max channel difference: {export_diff}");
+    if export_diff > 4 {
+        bail!("exported pixels differ from the rendered ones (max {export_diff})");
     }
 
     let image = image::RgbaImage::from_raw(frame.width, frame.height, identity)
@@ -151,7 +201,7 @@ pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
 fn mean(rgba: &[u8]) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0u64;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         sum += (f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2])) / 3.0;
         count += 1;
     }
@@ -264,13 +314,22 @@ fn render_frame(
     Ok(pixels)
 }
 
-fn max_rotation_diff(identity: &[u8], width: u32, height: u32, rotated: &[u8]) -> u8 {
+fn max_rotation_diff(
+    source: &[u8],
+    identity: &[u8],
+    width: u32,
+    height: u32,
+    rotated: &[u8],
+) -> u8 {
     let mut max_diff = 0u8;
     for x in 0..height {
         for y in 0..width {
             // rotated(x, y) should equal identity(y, height - 1 - x).
             let src = ((height as usize - 1 - x as usize) * width as usize + y as usize) * 4;
             let dst = ((y as usize) * height as usize + x as usize) * 4;
+            if source[src + 3] != 255 {
+                continue;
+            }
             for c in 0..3 {
                 let diff = identity[src + c].abs_diff(rotated[dst + c]);
                 max_diff = max_diff.max(diff);
@@ -280,7 +339,7 @@ fn max_rotation_diff(identity: &[u8], width: u32, height: u32, rotated: &[u8]) -
     max_diff
 }
 
-fn max_crop_diff(identity: &[u8], width: u32, height: u32, cropped: &[u8]) -> u8 {
+fn max_crop_diff(source: &[u8], identity: &[u8], width: u32, height: u32, cropped: &[u8]) -> u8 {
     let half_w = (width / 2).max(1);
     let half_h = (height / 2).max(1);
     let mut max_diff = 0u8;
@@ -288,6 +347,9 @@ fn max_crop_diff(identity: &[u8], width: u32, height: u32, cropped: &[u8]) -> u8
         for x in 0..half_w {
             let src = ((y as usize) * width as usize + x as usize) * 4;
             let dst = ((y as usize) * half_w as usize + x as usize) * 4;
+            if source[src + 3] != 255 {
+                continue;
+            }
             for c in 0..3 {
                 let diff = identity[src + c].abs_diff(cropped[dst + c]);
                 max_diff = max_diff.max(diff);

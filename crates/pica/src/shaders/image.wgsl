@@ -69,6 +69,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     rgb = (rgb - vec3<f32>(0.18)) * u.params.y + vec3<f32>(0.18);
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
+    // Transparent areas show a checkerboard fixed to the screen; adjustments
+    // apply to the picture only.
+    rgb = mix(checkerboard(in.position.xy), rgb, texel.a);
+
     // When the swapchain format is linear (Bgra8Unorm/Rgba8Unorm), encode the
     // sRGB transfer function here. When it is already *Srgb, hardware does it.
     if (u.params.z > 0.5) {
@@ -76,6 +80,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     return vec4<f32>(rgb, 1.0);
+}
+
+/// Two greys in 12-pixel squares, as linear light.
+fn checkerboard(position: vec2<f32>) -> vec3<f32> {
+    let cell = vec2<i32>(floor(position / 12.0));
+    let light = ((cell.x + cell.y) & 1) == 0;
+    return vec3<f32>(select(0.12, 0.22, light));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {

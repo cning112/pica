@@ -10,10 +10,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use pica_core::DecoderRegistry;
 
+use crate::prefetch::{self, Heading};
+
 #[derive(Debug, Default)]
 pub struct Gallery {
     paths: Vec<PathBuf>,
     index: usize,
+    /// Direction of the last move, which steers prefetching.
+    heading: Heading,
 }
 
 impl Gallery {
@@ -52,6 +56,7 @@ impl Gallery {
 
         self.paths = paths;
         self.index = index;
+        self.heading = Heading::Forward;
         Ok(())
     }
 
@@ -91,7 +96,7 @@ impl Gallery {
         if index == self.index {
             return false;
         }
-        self.index = index;
+        self.move_to(index);
         true
     }
 
@@ -99,7 +104,7 @@ impl Gallery {
         if self.is_empty() || self.index + 1 >= self.paths.len() {
             return false;
         }
-        self.index += 1;
+        self.move_to(self.index + 1);
         true
     }
 
@@ -107,7 +112,7 @@ impl Gallery {
         if self.index == 0 {
             return false;
         }
-        self.index -= 1;
+        self.move_to(self.index - 1);
         true
     }
 
@@ -122,21 +127,18 @@ impl Gallery {
         self.set_index(self.paths.len() - 1)
     }
 
-    /// Current ± `radius`, clipped to the gallery, including the current item.
-    pub fn window_ids(&self, radius: usize) -> Vec<u64> {
-        if self.is_empty() {
-            return Vec::new();
-        }
-        let start = self.index.saturating_sub(radius);
-        let end = (self.index + radius).min(self.paths.len() - 1);
-        (start..=end).map(|i| i as u64).collect()
+    /// The images worth preparing from here, most urgent first.
+    pub fn prefetch_window(&self) -> Vec<u64> {
+        prefetch::window(self.index as u64, self.len() as u64, self.heading)
     }
 
-    pub fn neighbours_in_window(&self, id: u64, radius: usize) -> bool {
-        let Some(current) = self.current_id() else {
-            return false;
+    fn move_to(&mut self, index: usize) {
+        self.heading = if index > self.index {
+            Heading::Forward
+        } else {
+            Heading::Backward
         };
-        id.abs_diff(current) <= radius as u64
+        self.index = index;
     }
 }
 
@@ -273,20 +275,29 @@ mod tests {
     }
 
     #[test]
-    fn window_ids_clip_at_edges() {
+    fn prefetch_window_follows_the_direction_of_travel() {
         let mut gallery = Gallery::empty();
         let dir = tempfile::tempdir().unwrap();
-        for name in ["1.jpg", "2.jpg", "3.jpg", "4.jpg"] {
-            fs::write(dir.path().join(name), b"x").unwrap();
+        for i in 1..=9 {
+            fs::write(dir.path().join(format!("{i}.jpg")), b"x").unwrap();
         }
         let registry = DecoderRegistry::new_default();
         gallery.load_from(dir.path(), &registry).unwrap();
-        assert_eq!(gallery.window_ids(2), vec![0, 1, 2]);
+        assert_eq!(gallery.prefetch_window(), [0, 1, 2, 3]);
 
-        gallery.set_index(2);
-        assert_eq!(gallery.window_ids(2), vec![0, 1, 2, 3]);
-        assert!(gallery.neighbours_in_window(0, 2));
-        assert!(!gallery.neighbours_in_window(9, 2));
+        gallery.last();
+        gallery.prev();
+        assert_eq!(gallery.prefetch_window(), [7, 6, 5, 4, 8]);
+        gallery.next();
+        assert_eq!(gallery.prefetch_window(), [8, 7]);
+        gallery.set_index(4);
+        assert_eq!(gallery.prefetch_window(), [4, 3, 2, 1, 5]);
+
+        // A freshly opened folder looks forward again.
+        gallery
+            .load_from(&dir.path().join("5.jpg"), &registry)
+            .unwrap();
+        assert_eq!(gallery.prefetch_window(), [4, 5, 6, 7, 3]);
     }
 
     #[test]

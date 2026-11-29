@@ -1,8 +1,9 @@
 # Pica Architecture
 
-**Status:** Phase 1 (standalone viewer) complete. Phase 2 (non-destructive editing) is
-mostly complete: GPU adjustments, rotation and atomic sidecars are implemented; crop
-handles and the export baker are still open. Phases 3a/3b are designed but not yet built.
+**Status:** the viewer (Phase 1) and non-destructive editing with export (Phase 2) are
+implemented, except crop handles. The library phases (3a/3b) are designed but not built,
+apart from the additional raster formats. Decisions are recorded in
+[`docs/adr/`](docs/adr).
 
 Pica is a clean-room desktop photo manager inspired by the workflow of Google Picasa.
 It contains no code or assets from proprietary binaries; all behaviour is implemented
@@ -15,7 +16,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | Goal | Target | How Pica gets there |
 |---|---|---|
 | Instant opening | < 10 ms perceived | level-0 EXIF preview + DCT-scaled decode + neighbour prefetch |
-| Instant stepping | 0 ms perceived | `[current-2 .. current+2]` previews precached and pre-uploaded |
+| Instant stepping | 0 ms perceived | neighbours precached and pre-uploaded, mostly ahead |
 | Non-destructive edits | never rewrite originals | per-image `.sidecar.json`, GPU-only adjustments |
 | Crash-safe persistence | no truncated sidecars | temp file → `sync_all` → atomic `rename` |
 | Direct filesystem library | no import step | scan folders, `notify` + reconciliation (Phase 3) |
@@ -33,10 +34,11 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | GPU | `wgpu` 30, WGSL |
 | Overlay UI | `egui` 0.37 + `egui-wgpu` + `egui-winit` |
 | JPEG | `jpeg-decoder` 0.3 (DCT shrink-on-load: 1/8, 1/4, 1/2, 1) |
+| Other raster formats | `image` 0.25, averaged down ([ADR-0008](docs/adr/0008-raster-formats-through-the-image-crate.md)) |
 | EXIF | `kamadak-exif` + a small TIFF walker for IFD1 thumbnails |
 | Colour | `qcms` 0.3 |
 | Sidecars | `serde` + `serde_json` |
-| Phase 3 index | `rusqlite` (WAL), `notify` — dependencies already present |
+| Phase 3 index (planned) | `rusqlite` (WAL), `notify` |
 
 `wgpu`/`winit`/`egui` were pinned to a mutually compatible set (`wgpu 30`, `winit 0.30.13`,
 `egui-wgpu 0.37` depends on both). Do not bump one without checking the others.
@@ -55,10 +57,12 @@ crates/
     src/color.rs             ICC → sRGB transform (qcms), chunked cancellation
     src/formats/mod.rs       FormatDecoder trait, registry, DecodedFrame
     src/formats/jpeg.rs      DCT-scaled/full/preview JPEG decode
+    src/formats/raster.rs    PNG, GIF, WebP, BMP, TIFF via `image`
     src/cache.rs             byte-budgeted LRU
     src/decode.rs            priority queue, worker pool, cancellation tokens
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
     src/edit_session.rs      binds edits to their image; debounce + flush policy
+    src/export.rs            bakes edits into a new JPEG/PNG file
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
@@ -67,6 +71,7 @@ crates/
     src/view.rs              fit / cursor-anchored zoom / pan clamp
     src/gallery.rs           directory scan, natural sort, window ids
     src/prefetch.rs          pure prefetch policy (what/which/quality)
+    src/exports.rs           background export threads
     src/selftest.rs          headless GPU verification
 ```
 
@@ -80,7 +85,7 @@ colour, caching, sidecars and (soon) indexing can be tested headlessly.
 ```mermaid
 flowchart LR
     FS[(Filesystem)] -->|scan_directory| G[Gallery]
-    G -->|navigate| P[Prefetch window<br/>current ±2]
+    G -->|navigate| P[Prefetch window<br/>3 ahead, 1 behind]
     P -->|DecodeTask + AtomicBool| Q[Priority heap]
     Q --> W[Decode workers<br/>2–6 threads]
     W -->|DecodedFrame| C[CPU LRU<br/>512 MB]
@@ -91,6 +96,10 @@ flowchart LR
     E -->|300 ms debounce / flush on switch| SW[Sidecar writer thread]
     SW -->|tmp → fsync → rename| FS
 ```
+
+At launch the decode service starts and the first plan is submitted before the window is
+created, for its expected size
+([ADR-0007](docs/adr/0007-decode-before-the-window-exists.md)).
 
 A navigation step performs, in order:
 
@@ -123,15 +132,16 @@ Three tiers (`DecodeLevel`):
   worker pool (available parallelism clamped to 2–6).
 * Every `DecodeTask` carries `Arc<AtomicBool>`; `cancel_except(&window_ids)` flips every
   token outside the new window.
-* A submission that a queued or running request for the same `(file, level)` already
-  **satisfies** is coalesced: the work is not restarted. Anything else (a larger window, a
+* A submission that a request for the same `(file, level)` already **satisfies** (queued,
+  running, or finished but not yet collected) is coalesced: the work is not restarted. Anything else (a larger window, a
   rotation or crop) replaces and cancels the old request. This is what lets the
   prefetcher re-plan on every step without throwing away a 100 ms screen-fit decode.
-* Workers check the token before decoding, after decoding, and every 64 rows during the
+* Workers check the token before decoding, after decoding, and between row chunks of the
   ICC transform. Results from a flipped token are dropped, never delivered to the UI.
 * **Prefetch policy** (`prefetch.rs`, pure and unit-tested): preview and screen-fit for
-  the current image and all four neighbours in the ±2 window; full resolution only when
-  `zoom > fit`; current and nearest neighbours are submitted first.
+  the current image, three ahead in the direction of travel and one behind
+  ([ADR-0006](docs/adr/0006-prefetch-ahead-of-the-direction-of-travel.md)), submitted in
+  that order; full resolution only when `zoom > fit`.
 * **Cached quality is size-aware**, not just level-aware. Every frame/texture records its
   decoded long edge. A screen-fit copy decoded for a 600 px window is *not* accepted for a
   3800 px window: the planner requests a larger copy, and a same-level-but-larger result
@@ -159,11 +169,11 @@ Memory caps:
 |---|---|---|
 | CPU decoded frames | 512 MB, 64 entries | `ByteLru` evicts by measured buffer bytes |
 | GPU textures | 256 MB, 5 entries | `TextureCache` refreshes the current image then evicts LRU |
-| Single frame guard | 120 MP | `jpeg.rs` refuses larger decodes |
+| Single frame guard | 120 MP decoded, 250 MP stored | `jpeg.rs` refuses larger ([ADR-0003](docs/adr/0003-contain-decoder-failures-per-image.md)) |
 
 The current image is protected from texture eviction unless it is the only entry left.
-The five-entry GPU budget deliberately matches the five screen-fit textures (current plus
-the ±2 window), so a step lands on an already-uploaded sharp texture.
+The five-entry GPU budget deliberately matches the five screen-fit textures of the
+prefetch window, so a step lands on an already-uploaded sharp texture.
 
 ### 5.2 Colour-managed GPU pipeline
 
@@ -172,7 +182,8 @@ the ±2 window), so a step lands on an already-uploaded sharp texture.
    with IFD0 — otherwise the decoder falls back to a scaled decode.
 2. **Decode** (`jpeg.rs`): `jpeg-decoder` performs DCT shrink-on-load; output is converted
    to tightly packed RGBA8 (RGB24, L8, L16 and CMYK32 handled).
-3. **Orientation**: `ImageBuf::oriented(1..8)` maps every destination pixel to its source
+3. **Orientation**: `ImageBuf::oriented(1..8)` (parallel, tiled —
+   [ADR-0005](docs/adr/0005-parallel-pixel-stages-before-a-c-codec.md)) maps every destination pixel to its source
    pixel, swapping dimensions for 5–8.
 4. **ICC → sRGB**: `qcms` transforms embedded profiles to sRGB on the CPU, in row chunks
    that observe cancellation. Missing/malformed profiles are treated as sRGB; sRGB
@@ -216,6 +227,8 @@ surface today.
   thread. Navigation, focus loss and quit flush immediately.
 * `SidecarWriter` keeps an in-memory overlay of queued writes. Reopening an image before
   its `fsync` completes reads the queued stack, not a stale sidecar.
+* A failed write is shown to the user and the edit stack is kept for the session
+  ([ADR-0004](docs/adr/0004-report-failed-sidecar-writes.md)).
 * Originals are never modified. Unknown JSON fields are ignored by serde; values are
   clamped on load and before every save.
 
@@ -224,8 +237,8 @@ surface today.
 The design is fixed: one process, one writer thread, `mpsc` mutations,
 `journal_mode=WAL`, `synchronous=NORMAL`; `notify` events for latency plus a throttled
 `(mtime_ns, size)` sweep for dropped events. The current gallery is an in-memory list so
-Phase 1 has no database dependency at runtime. `rusqlite` and `notify` are already
-declared for the next phase.
+Phase 1 has no database dependency; `rusqlite` and `notify` will be added with the
+index.
 
 ### 5.5 Chunked thumbnail store (Phase 3b — not yet built)
 
@@ -270,6 +283,7 @@ Borderless (`decorations: false`) dark window with an in-app title bar. Drag the
 | winit/main | input, egui, GPU submit/present, cache bookkeeping |
 | `pica-decode-N` (2–6) | header parse, decode, orientation, ICC, result send |
 | `pica-sidecar-writer` | atomic JSON writes and fsync |
+| `pica-export` (per export) | full decode, bake, encode, write |
 | Phase 3 indexer/watcher | SQLite writer, filesystem sweep |
 
 No shared mutable pixel buffers cross threads; decoded frames are moved by value and then
@@ -279,7 +293,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 8. Testing and verification
 
-* `cargo test --workspace` — 100 tests: orientation matrices, TIFF/thumbnail parsing,
+* `cargo test --workspace` — 131 tests: orientation matrices, TIFF/thumbnail parsing,
   DCT scaling, EXIF orientation end-to-end, ICC (Display P3 → sRGB with a real system
   profile), cancellation, priority ordering, LRU accounting, sidecar crash-safety,
   view maths, egui sizing behaviour, gallery sorting, bare-filename resolution,
@@ -296,13 +310,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   smoke test; captures the composed frame (offscreen if the window is occluded).
 * Measured on an M2 Max in a debug build: 2400×1600 JPEG preview ≈ 9 ms, full-res ≈ 31 ms.
   Release builds are faster.
-* Scheduling replay (24 MP JPEG set, 30 Hz key-repeat, release, decode only — no GPU
-  upload): with the old policy the final image sharpened in ~115 ms; with ±2 screen-fit
-  prefetch, no per-step full-res and request coalescing it is ~35 ms, and 10/23 steps
-  landed on an already-sharp image before the next 33 ms key. The remaining 30 fps gap
-  needs the codec/colour/orientation work below.
-* Large window: at 3800×2400 physical, a 6000 px source now decodes a 3000 px screen-fit
-  (0.8× fit, quantized to 1/2) instead of the full 6000 px image.
+* Measured launch and held-key numbers are in [`HANDOFF.md`](HANDOFF.md).
 
 ---
 
@@ -314,18 +322,17 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   viewer usable immediately; Phase 3a introduces the index without changing the UI API.
 * **Crop rect is in the sidecar and shader but has no drag handles.** Exposure, contrast
   and rotation are fully wired.
-* **Export baker not implemented.** Sidecars remain non-destructive; there is no
-  "bake to JPEG/PNG" action yet.
+* **Export** writes a new file with edits baked in on the CPU
+  ([ADR-0009](docs/adr/0009-export-bakes-edits-on-the-cpu.md)); it converts to sRGB and
+  carries EXIF but not XMP/IPTC.
 * **Display P3 output** is future work; P3 input is converted to sRGB.
 * **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
   previews are decoded on demand rather than stored.
-* **JPEG only.** The `FormatDecoder` registry is ready for PNG/WebP/HEIF/RAW decoders.
+* **No HEIC, AVIF or RAW.** The `FormatDecoder` registry is where they would be added.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
-* **Remaining perf work:** libjpeg-turbo (or `jpeg-decoder`'s NEON feature), parallel ICC
-  conversion, shader-side rotation, background folder scanning, startup decode overlap,
-  and a thumbnail cache. The scheduling replay still misses the 30 fps sharp target for
-  24 MP files.
+* **Remaining perf work:** Display P3 photos still miss the sharp target when an arrow
+  key is held; background folder scanning; a thumbnail cache.
 
 ---
 
@@ -340,11 +347,12 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 | 2 | WGSL exposure/contrast/rotation/crop | done |
 | 2 | egui adjustment UI | done (crop handles pending) |
 | 2 | Debounced atomic sidecars | done |
-| 2 | Background export baker | not started |
+| 2 | Background export | done |
 | 3a | SQLite index + single writer | not started |
 | 3a | notify + reconciliation sweep | not started |
 | 3a | Virtualized thumbnail grid | not started |
 | 3b | 128 MB WebP thumbnail packs + compaction | not started |
+| 3b | PNG/GIF/WebP/BMP/TIFF decoding | done |
 | 3b | HEIC/AVIF/RAW decoders | not started |
 | 3b | macOS Photos (PhotoKit, read-only source) | not started |
 | – | Display P3 output | not started |

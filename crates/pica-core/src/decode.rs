@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -230,8 +231,9 @@ impl DecodeService {
 
     /// Enqueues a job.
     ///
-    /// If a queued or running request for the same file and level already
-    /// satisfies this target, this is a no-op: restarting it would throw away
+    /// If a request for the same file and level that already satisfies this
+    /// target is queued, running, or finished but not yet collected, this is a
+    /// no-op: restarting it would throw away
     /// useful work — and with a non-abortable full-res decode, do so again and
     /// again during key-repeat navigation. Otherwise (e.g. the window grew or
     /// the image was rotated) the new request replaces and cancels the old one.
@@ -327,12 +329,29 @@ impl DecodeService {
 
     /// Non-blocking result poll; call from the event loop.
     pub fn try_next(&self) -> Option<DecodeEvent> {
-        self.results.try_recv().ok()
+        self.results
+            .try_recv()
+            .ok()
+            .map(|event| self.collect(event))
     }
 
     /// Blocking wait with timeout, primarily for tests and batch tools.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<DecodeEvent> {
-        self.results.recv_timeout(timeout).ok()
+        self.results
+            .recv_timeout(timeout)
+            .ok()
+            .map(|event| self.collect(event))
+    }
+
+    /// A request stays active until its result is handed out; otherwise a
+    /// caller that re-plans before reading the result would decode it twice.
+    fn collect(&self, event: DecodeEvent) -> DecodeEvent {
+        retire(
+            &self.shared,
+            (event.task.file_id, event.task.level),
+            &event.task.cancel_token,
+        );
+        event
     }
 
     /// Drains all currently available results.
@@ -403,14 +422,15 @@ fn worker_loop(
         }
 
         let started = Instant::now();
-        let result = decode_task(&registry, &queued.task);
+        let result = decode_contained(&registry, &queued.task);
         let elapsed = started.elapsed();
 
-        // The result may have become stale while it was being computed.
-        if queued.task.is_cancelled() {
+        // The result may have become stale while it was being computed. A format
+        // with no quick preview has nothing to report either.
+        let Some(result) = result.transpose().filter(|_| !queued.task.is_cancelled()) else {
             retire(&shared, key, &token);
             continue;
-        }
+        };
         if let Err(error) = &result {
             if error.is_cancelled() {
                 retire(&shared, key, &token);
@@ -418,6 +438,7 @@ fn worker_loop(
             }
         }
 
+        // The request stays active until the result is collected.
         if results
             .send(DecodeEvent {
                 task: queued.task,
@@ -426,16 +447,14 @@ fn worker_loop(
             })
             .is_err()
         {
-            retire(&shared, key, &token);
             return;
         }
-        retire(&shared, key, &token);
         wake();
     }
 }
 
-/// Removes a finished request from the active map, but only if it is still the
-/// request that this worker owns. A newer submission may have replaced it.
+/// Removes a request from the active map, but only if it is still the one that
+/// holds `token`. A newer submission may have replaced it.
 fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
     if let Ok(mut active) = shared.active.lock() {
         if active
@@ -447,27 +466,39 @@ fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
     }
 }
 
-fn decode_task(registry: &DecoderRegistry, task: &DecodeTask) -> Result<DecodedFrame> {
+/// Runs one job so that a panicking decoder costs that image only (ADR-0003).
+/// Decoders share no mutable state with the service, so unwinding past one
+/// cannot leave anything inconsistent.
+fn decode_contained(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Option<DecodedFrame>> {
+    panic::catch_unwind(AssertUnwindSafe(|| decode_task(registry, task))).unwrap_or_else(
+        |payload| {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown reason");
+            Err(PicaError::decode(
+                &task.path,
+                format!("decoder crashed: {reason}"),
+            ))
+        },
+    )
+}
+
+/// `Ok(None)`: there is no quick preview for this file.
+fn decode_task(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Option<DecodedFrame>> {
     let decoder = registry
         .decoder_for(&task.path)
         .ok_or_else(|| PicaError::Unsupported(task.path.display().to_string()))?;
 
     match task.level {
-        DecodeLevel::Preview => {
-            match decoder.decode_fast_preview(&task.path, &task.cancel_token)? {
-                Some(frame) => Ok(frame),
-                None => {
-                    let mut frame =
-                        decoder.decode_scaled(&task.path, task.target, &task.cancel_token)?;
-                    frame.is_preview = true;
-                    Ok(frame)
-                }
-            }
-        }
-        DecodeLevel::ScreenFit => {
-            decoder.decode_scaled(&task.path, task.target, &task.cancel_token)
-        }
-        DecodeLevel::FullRes => decoder.decode_full(&task.path, &task.cancel_token),
+        DecodeLevel::Preview => decoder.decode_fast_preview(&task.path, &task.cancel_token),
+        DecodeLevel::ScreenFit => decoder
+            .decode_scaled(&task.path, task.target, &task.cancel_token)
+            .map(Some),
+        DecodeLevel::FullRes => decoder
+            .decode_full(&task.path, &task.cancel_token)
+            .map(Some),
     }
 }
 
@@ -700,6 +731,113 @@ mod tests {
             .expect("in-flight request should finish");
         assert_eq!(event.task.file_id, 6);
         assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    /// Panics on every decode, like a codec hitting a malformed file.
+    struct PanickingDecoder;
+
+    impl FormatDecoder for PanickingDecoder {
+        fn name(&self) -> &'static str {
+            "BOOM"
+        }
+        fn supports(&self, ext: &str) -> bool {
+            ext == "boom"
+        }
+        fn probe(&self, _path: &Path) -> Result<Probe> {
+            panic!("probe exploded")
+        }
+        fn decode_fast_preview(
+            &self,
+            _path: &Path,
+            _cancel: &AtomicBool,
+        ) -> Result<Option<DecodedFrame>> {
+            panic!("preview exploded")
+        }
+        fn decode_scaled(
+            &self,
+            _path: &Path,
+            _target: DecodeTarget,
+            _cancel: &AtomicBool,
+        ) -> Result<DecodedFrame> {
+            panic!("scaled decode exploded")
+        }
+        fn decode_full(&self, _path: &Path, _cancel: &AtomicBool) -> Result<DecodedFrame> {
+            panic!("full decode exploded")
+        }
+    }
+
+    #[test]
+    fn a_panicking_decoder_reports_an_error_and_the_worker_survives() {
+        let mut registry = DecoderRegistry::new_default();
+        registry.register(Box::new(PanickingDecoder));
+        registry.register(Box::new(FakeDecoder {
+            delay: Duration::ZERO,
+            calls: Arc::default(),
+        }));
+        // One worker: if the panic killed it, nothing else could finish.
+        let svc = DecodeService::new(Arc::new(registry), Some(1), Arc::new(|| {}));
+        let boom = || DecodeTask::new(1, "bad.boom", DecodeLevel::FullRes, DecodeTarget::Full);
+        let wait = || {
+            svc.recv_timeout(Duration::from_secs(5))
+                .expect("every job reports back")
+        };
+
+        svc.submit(boom());
+        let error = wait().result.unwrap_err().to_string();
+        assert!(error.contains("full decode exploded"), "{error}");
+
+        svc.submit(DecodeTask::new(
+            2,
+            "good.fake",
+            DecodeLevel::FullRes,
+            DecodeTarget::Full,
+        ));
+        assert!(wait().result.is_ok());
+
+        // The failed request's slot was released, so it can be asked again.
+        svc.submit(boom());
+        assert!(wait().result.is_err());
+    }
+
+    #[test]
+    fn a_format_without_a_quick_preview_delivers_nothing_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        // Never read: the preview is declined before the file is opened.
+        std::fs::write(&path, b"").unwrap();
+        let svc = DecodeService::new(
+            Arc::new(DecoderRegistry::new_default()),
+            Some(1),
+            Arc::new(|| {}),
+        );
+        let preview =
+            || DecodeTask::new(1, &path, DecodeLevel::Preview, DecodeTarget::LongEdge(320));
+        svc.submit(preview());
+        assert!(svc.recv_timeout(Duration::from_millis(300)).is_none());
+        // The slot was released, so asking again is accepted and also quiet.
+        svc.submit(preview());
+        assert!(svc.recv_timeout(Duration::from_millis(100)).is_none());
+        assert!(svc.shared.active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finished_but_uncollected_result_still_coalesces() {
+        let (svc, calls) = service(0);
+        let task = || DecodeTask::new(3, "x.fake", DecodeLevel::FullRes, DecodeTarget::Full);
+        svc.submit(task());
+        // Wait until the result is sitting in the channel, unread.
+        while svc.results.is_empty() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        svc.submit(task());
+        assert!(svc.recv_timeout(Duration::from_secs(2)).is_some());
+        assert!(svc.recv_timeout(Duration::from_millis(200)).is_none());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+
+        // Once collected, the same request decodes again.
+        svc.submit(task());
+        assert!(svc.recv_timeout(Duration::from_secs(2)).is_some());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
     }
 
     #[test]

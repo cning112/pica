@@ -8,7 +8,7 @@
 //! operation.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -221,7 +221,7 @@ fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         // Directory fsync is best-effort: some filesystems reject it.
-        if let Ok(dir) = File::open(parent) {
+        if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
     }
@@ -236,6 +236,16 @@ struct WriteJob {
     token: u64,
 }
 
+/// A sidecar write that did not reach disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteFailure {
+    pub image: PathBuf,
+    pub message: String,
+}
+
+/// Called on the writer thread when a failure is ready to be collected.
+pub type FailureWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Serializes sidecar writes on one background thread, keeping `fsync` off the
 /// render thread.
 ///
@@ -245,32 +255,52 @@ struct WriteJob {
 pub struct SidecarWriter {
     tx: Option<Sender<WriteJob>>,
     handle: Option<JoinHandle<()>>,
-    /// Latest queued/in-flight stack per image, removed once durable.
+    /// Latest unsaved stack per image (queued, in flight or failed), removed
+    /// once durable.
     pending: Arc<Mutex<HashMap<PathBuf, (u64, EditStack)>>>,
+    failures: Arc<Mutex<Vec<WriteFailure>>>,
     next_token: AtomicU64,
 }
 
 impl SidecarWriter {
     pub fn spawn() -> Self {
+        Self::with_waker(Arc::new(|| {}))
+    }
+
+    /// Spawns the writer thread; `wake` fires after each failed write.
+    pub fn with_waker(wake: FailureWaker) -> Self {
         let (tx, rx) = mpsc::channel::<WriteJob>();
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let failures = Arc::new(Mutex::new(Vec::new()));
         let worker_pending = Arc::clone(&pending);
+        let worker_failures = Arc::clone(&failures);
         let handle = thread::Builder::new()
             .name("pica-sidecar-writer".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let result = save_atomic(&job.image, &job.stack);
-                    if let Ok(mut pending) = worker_pending.lock() {
-                        // Only clear if no newer write has replaced this one.
-                        if pending
-                            .get(&job.image)
-                            .is_some_and(|(token, _)| *token == job.token)
-                        {
-                            pending.remove(&job.image);
+                    match save_atomic(&job.image, &job.stack) {
+                        Ok(()) => {
+                            if let Ok(mut pending) = worker_pending.lock() {
+                                // Only clear if no newer write has replaced it.
+                                if pending
+                                    .get(&job.image)
+                                    .is_some_and(|(token, _)| *token == job.token)
+                                {
+                                    pending.remove(&job.image);
+                                }
+                            }
                         }
-                    }
-                    if let Err(error) = result {
-                        tracing::warn!(%error, path = %job.image.display(), "sidecar write failed");
+                        // The stack stays pending, so the session still shows it.
+                        Err(error) => {
+                            tracing::warn!(%error, path = %job.image.display(), "sidecar write failed");
+                            if let Ok(mut failures) = worker_failures.lock() {
+                                failures.push(WriteFailure {
+                                    image: job.image,
+                                    message: error.to_string(),
+                                });
+                            }
+                            wake();
+                        }
                     }
                 }
             })
@@ -279,8 +309,17 @@ impl SidecarWriter {
             tx: Some(tx),
             handle: Some(handle),
             pending,
+            failures,
             next_token: AtomicU64::new(1),
         }
+    }
+
+    /// Failures since the last call, oldest first.
+    pub fn take_failures(&self) -> Vec<WriteFailure> {
+        self.failures
+            .lock()
+            .map(|mut failures| std::mem::take(&mut *failures))
+            .unwrap_or_default()
     }
 
     /// Queues an atomic write. Returns immediately; the latest value is also

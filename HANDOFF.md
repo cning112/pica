@@ -5,8 +5,9 @@ This file is the practical state-of-the-world for whoever continues the work.
 
 ## Where things stand
 
-Phase 1 is complete and verified. Phase 2 is largely complete. The app is runnable and
-usable today:
+Pica is a usable viewer with basic non-destructive editing and export. Real windows have
+been tried only on macOS (Apple Silicon). Design decisions are recorded in `docs/adr/`;
+write the ADR before implementing a new one.
 
 ```bash
 cargo run --release -p pica -- samples/gradient.jpg
@@ -22,67 +23,48 @@ What works:
 
 * borderless dark window, drag the top strip to move, `Close`/`Esc` to quit;
 * folder scan with natural sorting, keyboard navigation, drag-and-drop of a file/folder;
-* three-tier decode queue with priority, cancellation and request coalescing;
-* ±2 screen-fit/preview prefetch, with full resolution requested only on zoom;
-* EXIF orientation, EXIF thumbnails, DCT shrink-on-load;
-* ICC → sRGB (qcms), verified against a real Display P3 profile;
+* JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, EXIF orientation, ICC → sRGB;
+* three-tier decode queue with priority, cancellation, coalescing and panic containment;
+* prefetch three ahead and one behind, started before the window exists;
+* screen-size decodes sized for the viewport, crop and rotation; full size only on zoom;
 * CPU 512 MB / 64-entry and GPU 256 MB / 5-entry LRUs;
 * fit, cursor-anchored zoom, pan clamping, 1:1 zoom, double-click zoom;
-* exposure, contrast, rotation and crop uniforms in the shader;
-* egui overlay with exposure/contrast/rotation controls and HUD;
-* image-bound `EditSession` with debounced, atomic `.sidecar.json` persistence;
-* headless GPU selftest with pixel-exact rotation/crop assertions.
+* exposure, contrast, rotation (crop in the data model, shader and export);
+* image-bound `EditSession` with debounced, atomic `.sidecar.json` persistence and
+  visible save failures;
+* export to a new JPEG/PNG with edits applied and EXIF carried over;
+* headless GPU self-test: rotation and crop pixel-exact, export matching the shader.
 
-Not built yet: crop drag handles, export baker, SQLite index, filesystem watcher,
-virtual thumbnail grid, thumbnail pack store, HEIC/RAW decoders, Display P3 output.
-`rusqlite`/`notify` are already in `Cargo.toml`, unused.
+## Continuous integration
 
-## Recently fixed (architecture review)
+`.github/workflows/ci.yml` (ADR-0002) runs on pull requests, pushes to `main`, weekly and
+on manual dispatch: format, Clippy and tests on macOS, Linux and Windows; the GPU
+self-test on macOS, and on Linux with Mesa's software Vulkan driver; a check with the
+minimum Rust version; and `cargo audit`. No job opens a real window.
 
-* **Edits could be written to the next image.** `EditSession` now captures the image path
-  when opened and performs its own flush-on-switch; `app.rs` no longer reads
-  `gallery.current()` at save time. Covered by the edit-session tests.
-* **`pica a.jpg` failed.** `Gallery::load_from` now calls `std::path::absolute` before
-  splitting the parent, so a bare relative filename resolves against the current
-  directory while symlinks still stay in their own directory.
+## Measured performance
 
-## Recent performance work (review fixes 1–3)
+Apple M2 Max, 24 MP photos, default window, loaded machine; time until the sharp texture
+is ready (excludes presentation, because the screen was locked for part of the work).
+"Before" is commit `b836e41`.
 
-* **Prefetch screen-fit for the whole ±2 window**, not just previews. `prefetch.rs` is a
-  pure policy module; `PrefetchInput` + cache-level closures make it testable without a
-  window. Current and nearest neighbours are submitted first.
-* **Full resolution only when zoomed past fit.** At fit, the display level is `SCREEN`.
-  Zoom/pinch/double-click/1:1 call `maybe_request_full_res`; the predicate is unit-tested.
-* **Decode requests coalesce.** Re-planning no longer cancels an identical queued or
-  in-flight request; only a genuinely different target size replaces it. This is what
-  makes per-step re-planning safe.
+| | before | now |
+|---|---|---|
+| Launch, camera JPEG | 155 ms | 128 ms |
+| Launch, no embedded thumbnail | 238 ms | 129 ms |
+| Launch, progressive | 575 ms | 305 ms |
+| Launch, Display P3 | 208 ms | 136 ms |
+| Held key at 30 steps/s, sharp in time (camera) | 0 of 22 | 18 of 22 |
+| Held key, portrait | 10–15 of 22 | 20 of 22 |
+| Held key, Display P3 | 0 of 22 | 0–1 of 22 |
 
-Headless 24 MP scheduling replay (30 Hz, decode only, no GPU upload): final sharp image
-~35 ms, 10/23 steps already sharp before the next key, versus ~115 ms and 0/23 with the
-old policy. The 30 fps target still needs fixes 4–6 (libjpeg-turbo/NEON, parallel ICC,
-shader rotation) and fix 7 (fit-sized targets).
-
-### Resize fix + fit-sized targets (fix 7)
-
-* `CachedCopy` records the decoded long edge, not just the level. `is_better` upgrades a
-  same-level copy when the window grows; `best_frame_copy`/`texture_cache.cached_copy`
-  feed the planner.
-* Screen-fit requests carry a `FitSpec` and are sized by the decoder (ADR-0001), which
-  covers rotation and crop and does not wait for the preview. Edits that change geometry
-  re-plan.
-* `Resized` debounces 150 ms, upgrades immediately from a larger cached frame, then
-  re-plans. Verified in a real window: 1200×840 (texture 1500) → 3800×2400 (texture 3000).
-* Large windows no longer force a full decode: 3800×2400 from a 6000 px source targets
-  the 3000 px half decode.
-
-Remaining review items not yet done: codec speed (4/4a), parallel P3 conversion (5),
-shader rotation (6), pre-window decode (8), background folder scan (9), thumbnail cache
-for no-thumbnail/progressive files (10).
+With the screen unlocked, launch to sharp for the camera JPEG went from about 367 ms to
+261 ms when decoding moved ahead of window creation. Picasa was not benchmarked.
 
 ## Commands
 
 ```bash
-cargo test --workspace                 # 100 tests, no GPU required
+cargo test --workspace                 # 131 tests, no GPU required
 cargo clippy --workspace --all-targets # clean
 cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica.png
 RUST_LOG=info cargo run -p pica -- samples/gradient.jpg
@@ -102,7 +84,8 @@ If `~/.cargo` is not writable (sandboxed agent), build with
 ## Do not break these
 
 1. **Decode cancellation.** Every task needs a token; `cancel_except` must run on every
-   navigation step. Never block the UI thread on a decode.
+   navigation step. Never block the UI thread on a decode. A request stays active until
+   its result is collected.
 2. **Logical dimensions.** View geometry and the zoom readout use
    `DecodedFrame::logical_dimensions()`, not the texture/preview size. `jpeg-decoder`'s
    `info()` returns the **scaled** size after `scale()`; capture the original dimensions
@@ -115,6 +98,8 @@ If `~/.cargo` is not writable (sandboxed agent), build with
 5. **Colour path.** sRGB textures → linear math → explicit encode for the linear
    swapchain. If you change the surface format, update `ImageRenderer::encode_output`.
 6. **Clean-room.** No reverse-engineered Picasa assets, binaries or formats.
+7. **Shader and export agree.** Every adjustment exists in `image.wgsl` and in
+   `export.rs`; the self-test compares them. Fit sizing lives only in `fit.rs`.
 
 ## Version-specific landmines (already handled — keep them handled)
 
@@ -136,7 +121,30 @@ If `~/.cargo` is not writable (sandboxed agent), build with
 * **EXIF inline values:** a SHORT stored in the value field is the value, not an offset.
   The TIFF walker reads `entry_offset + 8`.
 
-## Next milestone: Phase 3a (index + virtual gallery)
+## Open work towards production
+
+In suggested order.
+
+1. **Real windows on Windows and Linux.** CI runs the tests there but has never shown a
+   window on either.
+2. **Installable builds.** A macOS app bundle, release archives for all three platforms,
+   and an icon. Signing and notarisation need an Apple developer certificate. A bundle
+   also needs a native open dialog, and "Open With" from Finder needs an open-file event
+   handler, which `winit` 0.30 does not provide.
+3. **Held-key speed for Display P3 photos** (typical of iPhones): a screen-size decode
+   still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
+   records the trade-off).
+4. **Crop handles.** Data model, shader, sizing and export already support crop.
+5. **Diagnostics.** A log file and panic report; a GUI launch currently loses stderr.
+6. **GPU robustness.** Device loss and out-of-memory are not handled; the device is
+   created with default limits, so images wider than 8192 px are downscaled for upload.
+7. **Library** (Phase 3a, below), which also covers rescanning the open folder: new
+   files, including exports, appear only after reopening it. The scan is synchronous
+   (about 150 ms for 20,000 files).
+8. **Memory.** Several very large non-JPEG files decode at full size concurrently, so
+   peak memory can reach gigabytes.
+
+## Library milestone: Phase 3a (index + virtual gallery)
 
 Suggested order, each step independently testable:
 
@@ -156,9 +164,8 @@ Suggested order, each step independently testable:
 6. **Pack store** (`thumbs.rs`): 128 MB append-only blocks; compaction when dead bytes
    exceed 30%; update offsets in one transaction before unlinking a block.
 
-Phase 3b after that: `image`-crate decoders for PNG/WebP/TIFF, `libheif-rs` for HEIC/AVIF,
-`rawloader` for RAW embedded previews. Add them through `DecoderRegistry::register`
-without touching the app.
+HEIC/AVIF (`libheif-rs`) and RAW embedded previews register through
+`DecoderRegistry::register` without touching the app.
 
 ## Future: macOS Photos as a read-only source (Phase 3b)
 
@@ -182,18 +189,14 @@ When this is picked up:
 Do this after Phase 3a (filesystem index + gallery); the current `Gallery`/decoder API is
 deliberately asset-oriented enough to extend later.
 
-## Other valuable follow-ups
+## Other follow-ups
 
-* **Presenter for "show the current image"** (review candidate 2): the prefetch *policy*
-  now lives in `prefetch.rs`, but frame/texture cache policy and display-level selection
-  still live in `app.rs`. Moving those behind one interface is the next large seam.
-* Crop drag handles (the shader and sidecar already support normalized crop).
-* Export baker: render the edit stack on the GPU into an offscreen texture and encode
-  PNG/JPEG; keep originals untouched.
+* **Presenter for "show the current image"** (architecture review): the prefetch *policy*
+  lives in `prefetch.rs`, but cache policy and display-level selection still live in
+  `app.rs`.
 * Display-P3 output: request a wide-gamut swapchain colour space and emit P3 primaries;
   keep the linear working space.
-* Per-directory gallery cache so switching folders is instant after the first scan.
-* A `pica --probe` CLI for metadata debugging (useful when adding formats).
+* A `pica --probe` CLI for metadata debugging.
 
 ## Verification before you hand back
 

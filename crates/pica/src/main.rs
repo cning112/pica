@@ -8,6 +8,7 @@
 //!   pica --selftest <image> --out <file.png>
 
 mod app;
+mod exports;
 mod gallery;
 mod gpu;
 mod prefetch;
@@ -103,6 +104,7 @@ fn print_help() {
          [ ]                     exposure −/+\n  \
          , .                     contrast −/+\n  \
          0                       reset adjustments\n  \
+         Cmd/Ctrl+E              export an edited copy\n  \
          F11                     fullscreen\n  \
          Esc / Cmd+Q             quit\n\n\
          Drop a folder or an image anywhere on the window to open it.\n"

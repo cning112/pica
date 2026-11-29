@@ -7,14 +7,15 @@ use std::sync::atomic::AtomicBool;
 
 use jpeg_decoder::{Decoder, PixelFormat};
 
-use super::{DecodedFrame, FormatDecoder, Probe};
+use super::{check_size, DecodedFrame, FormatDecoder, Probe, MAX_DECODE_PIXELS};
 use crate::error::{check_cancelled, PicaError, Result};
 use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
 use crate::metadata::read_exif;
 
-/// Guard against absurd/malicious dimensions before allocating a full frame.
-const MAX_DECODE_PIXELS: u64 = 120_000_000;
+/// Largest stored image that will be touched at all: progressive JPEG needs
+/// coefficient buffers for every pixel even when scaled (ADR-0003).
+const MAX_SOURCE_PIXELS: u64 = 250_000_000;
 /// A preview decode fallback target when no usable EXIF thumbnail exists.
 const PREVIEW_FALLBACK_DIM: u32 = 320;
 /// Embedded thumbnails larger than this are treated as suspicious and ignored.
@@ -116,6 +117,7 @@ fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result
     // `info()` reports the *output* size once `scale` has run, so capture the
     // original dimensions first.
     let (source_width, source_height) = (u32::from(info.width), u32::from(info.height));
+    check_size(source_width, source_height, MAX_SOURCE_PIXELS)?;
 
     let (out_w, out_h) = match target {
         DecodeTarget::Full => (info.width, info.height),
@@ -141,12 +143,7 @@ fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result
     if out_w == 0 || out_h == 0 {
         return Err(PicaError::decode(path, "decoded JPEG has a zero dimension"));
     }
-    let output_pixels = u64::from(out_w) * u64::from(out_h);
-    if output_pixels > MAX_DECODE_PIXELS {
-        return Err(PicaError::Invalid(format!(
-            "refusing to decode {out_w}x{out_h} ({output_pixels} px, limit {MAX_DECODE_PIXELS})"
-        )));
-    }
+    check_size(u32::from(out_w), u32::from(out_h), MAX_DECODE_PIXELS)?;
 
     check_cancelled(cancel)?;
     let raw = decoder.decode().map_err(|e| PicaError::decode(path, e))?;
@@ -266,8 +263,10 @@ fn pixels_to_rgba(
                 return Err(size_mismatch(path, raw.len(), expected_px * 2));
             }
             let luma: Vec<u8> = raw
-                .chunks_exact(2)
-                .map(|c| (u16::from_ne_bytes([c[0], c[1]]) >> 8) as u8)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| (u16::from_ne_bytes(*c) >> 8) as u8)
                 .collect();
             ImageBuf::from_luma8(w, h, &luma)
         }
@@ -279,7 +278,7 @@ fn pixels_to_rgba(
             // conversion: R = C'*K'/255 (same for G/B). Not colour-managed, but
             // CMYK JPEGs are rare and this beats refusing to display them.
             let mut rgba = Vec::with_capacity(expected_px * 4);
-            for px in raw.chunks_exact(4) {
+            for px in raw.as_chunks::<4>().0 {
                 let c = u16::from(px[0]);
                 let m = u16::from(px[1]);
                 let y = u16::from(px[2]);

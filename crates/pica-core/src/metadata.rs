@@ -306,6 +306,108 @@ impl<'a> Tiff<'a> {
     }
 }
 
+const TAG_ORIENTATION: u16 = 0x0112;
+const TAG_THUMBNAIL_OFFSET: u16 = 0x0201;
+const TAG_THUMBNAIL_LENGTH: u16 = 0x0202;
+const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_MAKER_NOTE: u16 = 0x927C;
+const TAG_COLOUR_SPACE: u16 = 0xA001;
+const TAG_PIXEL_X: u16 = 0xA002;
+const TAG_PIXEL_Y: u16 = 0xA003;
+
+/// Adapts a photo's EXIF block to an exported copy of `size` upright sRGB
+/// pixels. Entries keep their offsets, so values are patched in place; data
+/// that would show the unedited picture is zeroed: the thumbnail always, and
+/// the maker note too when `cropped`.
+///
+/// `None` if the block cannot be parsed, in which case it should be dropped.
+pub fn exif_for_export(tiff: &[u8], size: (u32, u32), cropped: bool) -> Option<Vec<u8>> {
+    let reader = Tiff::new(tiff)?;
+    let ifd0_offset = reader.u32(4)?;
+    let ifd0 = reader.ifd(ifd0_offset)?;
+    let mut out = tiff.to_vec();
+    let le = reader.le;
+
+    let zero = |out: &mut [u8], start: usize, length: usize| {
+        if let Some(bytes) = start
+            .checked_add(length)
+            .and_then(|end| out.get_mut(start..end))
+        {
+            bytes.fill(0);
+        }
+    };
+    // Writes a SHORT or LONG that is stored inside its 12-byte entry.
+    let set = |out: &mut [u8], entry: &IfdEntry, value: u32| {
+        let at = entry.entry_offset + 8;
+        let short = reader.u16(entry.entry_offset + 2) == Some(3);
+        let bytes = match (short, le) {
+            (true, true) => {
+                let [a, b] = (value.min(u32::from(u16::MAX)) as u16).to_le_bytes();
+                [a, b, 0, 0]
+            }
+            (true, false) => {
+                let [a, b] = (value.min(u32::from(u16::MAX)) as u16).to_be_bytes();
+                [a, b, 0, 0]
+            }
+            (false, true) => value.to_le_bytes(),
+            (false, false) => value.to_be_bytes(),
+        };
+        if let Some(slot) = out.get_mut(at..at + 4) {
+            slot.copy_from_slice(&bytes);
+        }
+    };
+
+    for entry in &ifd0.entries {
+        if entry.tag == TAG_ORIENTATION {
+            set(&mut out, entry, 1);
+        }
+    }
+
+    if let Some(exif) = ifd0
+        .entries
+        .iter()
+        .find(|e| e.tag == TAG_EXIF_IFD)
+        .and_then(|e| reader.entry_long(e))
+        .and_then(|offset| reader.ifd(offset))
+    {
+        for entry in &exif.entries {
+            match entry.tag {
+                TAG_COLOUR_SPACE => set(&mut out, entry, 1),
+                TAG_PIXEL_X => set(&mut out, entry, size.0),
+                TAG_PIXEL_Y => set(&mut out, entry, size.1),
+                TAG_MAKER_NOTE if cropped => {
+                    // An UNDEFINED array: count bytes at the stored offset.
+                    let length = reader.u32(entry.entry_offset + 4)? as usize;
+                    if length > 4 {
+                        zero(&mut out, reader.entry_long(entry)? as usize, length);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if ifd0.next_offset != 0 {
+        if let Some(ifd1) = reader.ifd(ifd0.next_offset) {
+            let value = |tag| {
+                ifd1.entries
+                    .iter()
+                    .find(|e| e.tag == tag)
+                    .and_then(|e| reader.entry_long(e))
+            };
+            if let (Some(start), Some(length)) =
+                (value(TAG_THUMBNAIL_OFFSET), value(TAG_THUMBNAIL_LENGTH))
+            {
+                zero(&mut out, start as usize, length as usize);
+            }
+        }
+        // Unlink the thumbnail directory.
+        let next = ifd0_offset as usize + 2 + ifd0.entries.len() * 12;
+        zero(&mut out, next, 4);
+    }
+    Some(out)
+}
+
 /// Builds a minimal little-endian TIFF/EXIF block. Test utility, also useful
 /// for generating fixtures in integration tests.
 #[doc(hidden)]
@@ -365,6 +467,56 @@ pub fn build_app1_segment(tiff: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Big-endian block: IFD0 → Exif IFD holding colour space, width and a
+    /// 16-byte maker note.
+    fn tiff_with_exif_ifd() -> Vec<u8> {
+        fn entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: [u8; 4]) {
+            out.extend_from_slice(&tag.to_be_bytes());
+            out.extend_from_slice(&kind.to_be_bytes());
+            out.extend_from_slice(&count.to_be_bytes());
+            out.extend_from_slice(&value);
+        }
+        let mut out = b"MM\0\x2a\0\0\0\x08".to_vec();
+        out.extend_from_slice(&1u16.to_be_bytes()); // IFD0 at 8
+        entry(&mut out, TAG_EXIF_IFD, 4, 1, 26u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(out.len(), 26);
+        out.extend_from_slice(&3u16.to_be_bytes()); // Exif IFD
+        entry(&mut out, TAG_COLOUR_SPACE, 3, 1, [0xFF, 0xFF, 0, 0]);
+        entry(&mut out, TAG_PIXEL_X, 4, 1, 6000u32.to_be_bytes());
+        entry(&mut out, TAG_MAKER_NOTE, 7, 16, 68u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(out.len(), 68);
+        out.extend_from_slice(b"PREVIEW-OF-PHOTO");
+        out
+    }
+
+    #[test]
+    fn export_corrects_the_exif_directory() {
+        let source = tiff_with_exif_ifd();
+        let out = exif_for_export(&source, (300, 200), false).unwrap();
+        assert_eq!(out.len(), source.len());
+        // Colour space became sRGB, the width matches the export.
+        assert_eq!(&out[36..40], &[0, 1, 0, 0]);
+        assert_eq!(&out[48..52], &300u32.to_be_bytes());
+        // An uncropped export keeps the maker note.
+        assert_eq!(&out[68..], b"PREVIEW-OF-PHOTO");
+    }
+
+    #[test]
+    fn cropped_export_blanks_the_maker_note() {
+        let out = exif_for_export(&tiff_with_exif_ifd(), (300, 200), true).unwrap();
+        assert_eq!(&out[68..], &[0u8; 16]);
+    }
+
+    #[test]
+    fn export_survives_truncated_exif() {
+        let whole = tiff_with_exif_ifd();
+        for length in 0..whole.len() {
+            let _ = exif_for_export(&whole[..length], (1, 1), true);
+        }
+    }
 
     #[test]
     fn parses_orientation_big_and_little_endian() {

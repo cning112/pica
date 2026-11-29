@@ -13,6 +13,7 @@ pub mod color;
 pub mod decode;
 pub mod edit_session;
 pub mod error;
+pub mod export;
 pub mod fit;
 pub mod formats;
 pub mod image_buf;
@@ -25,7 +26,7 @@ pub use error::{PicaError, Result};
 pub use fit::{DecodeTarget, FitSpec};
 pub use formats::{DecodedFrame, DecoderRegistry, FormatDecoder, Probe};
 pub use image_buf::ImageBuf;
-pub use sidecar::{CropRect, EditStack, SidecarWriter};
+pub use sidecar::{CropRect, EditStack, SidecarWriter, WriteFailure};
 
 /// Semantic version of the core crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

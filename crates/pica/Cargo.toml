@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["photo", "image-viewer", "jpeg", "wgpu"]
+keywords = ["photo", "image-viewer", "viewer", "wgpu"]
 categories = ["graphics", "multimedia::images"]
 
 [[bin]]
@@ -17,20 +17,17 @@ path = "src/main.rs"
 pica-core = { path = "../pica-core" }
 anyhow.workspace = true
 bytemuck.workspace = true
-crossbeam-channel.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
 pollster.workspace = true
 lru.workspace = true
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-thiserror.workspace = true
+image.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 
 [dev-dependencies]
-lru.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image.workspace = true
 tempfile = "3"

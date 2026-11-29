@@ -6,6 +6,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rayon::prelude::*;
+
 use crate::error::{PicaError, Result};
 use crate::image_buf::ImageBuf;
 
@@ -38,9 +40,9 @@ impl SrgbTransform {
         Some(Self { transform })
     }
 
-    /// Applies the transform in row-major chunks, checking cancellation between
-    /// chunks. Colour conversion of a 100 MP image is not instantaneous, so it
-    /// participates in the same abort protocol as decoding.
+    /// Applies the transform to chunks of rows in parallel (ADR-0005), checking
+    /// cancellation before each. Colour conversion of a 100 MP image is not
+    /// instantaneous, so it participates in the same abort protocol as decoding.
     pub fn apply(&self, image: &mut ImageBuf, cancel: &AtomicBool) -> Result<()> {
         const CHUNK_ROWS: u32 = 64;
         let stride = image.stride();
@@ -51,13 +53,15 @@ impl SrgbTransform {
         let bytes_per_chunk = rows_per_chunk as usize * stride;
         let pixels = image.rgba8_mut();
 
-        for chunk in pixels.chunks_mut(bytes_per_chunk) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(PicaError::Cancelled);
-            }
-            self.transform.apply(chunk);
-        }
-        Ok(())
+        pixels
+            .par_chunks_mut(bytes_per_chunk)
+            .try_for_each(|chunk| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PicaError::Cancelled);
+                }
+                self.transform.apply(chunk);
+                Ok(())
+            })
     }
 }
 

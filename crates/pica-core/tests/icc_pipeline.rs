@@ -95,13 +95,37 @@ fn embedded_display_p3_profile_is_transformed_to_srgb() {
     // range and alpha must remain opaque.
     let mean = tagged_frame
         .pixels_rgba8
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| (u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) as f64 / 3.0)
         .sum::<f64>()
         / (tagged_frame.width * tagged_frame.height) as f64;
     assert!((5.0..250.0).contains(&mean), "mean {mean} looks wrong");
     assert!(tagged_frame
         .pixels_rgba8
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|p| p[3] == 255));
+}
+
+#[test]
+fn a_large_image_is_converted_the_same_everywhere() {
+    let profile_path = Path::new("/System/Library/ColorSync/Profiles/Display P3.icc");
+    if !profile_path.exists() {
+        return;
+    }
+    let profile = std::fs::read(profile_path).unwrap();
+    // One flat colour over many chunks: any chunk skipped or converted twice
+    // shows up as a second colour.
+    let (w, h) = (1024u32, 777u32);
+    let flat = [200u8, 60, 40, 255].repeat((w * h) as usize);
+    let mut image = pica_core::ImageBuf::from_rgba8(w, h, flat).unwrap();
+    assert!(
+        pica_core::color::normalize_to_srgb(&mut image, Some(&profile), &false.into()).unwrap()
+    );
+    let pixels = image.rgba8().as_chunks::<4>().0;
+    assert_ne!(pixels[0], [200, 60, 40, 255]);
+    assert!(pixels.iter().all(|p| *p == pixels[0]));
 }

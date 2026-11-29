@@ -8,19 +8,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 crossbeam-channel.workspace = true
+image.workspace = true
 jpeg-decoder.workspace = true
 kamadak-exif.workspace = true
 lru.workspace = true
-notify.workspace = true
 qcms.workspace = true
-rusqlite.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+anyhow.workspace = true
+image.workspace = true
 tempfile = "3"

@@ -6,8 +6,9 @@
 //!
 //! Rules (from the performance review):
 //! * level 0 (preview) and level 1 (screen-fit) for the current image;
-//! * preview **and** screen-fit for every neighbour in the ±2 window, so a step
-//!   can hit an already-decoded, already-uploaded sharp texture;
+//! * preview **and** screen-fit for every neighbour in the window — mostly ahead
+//!   in the direction of travel — so a step can hit an already-uploaded sharp
+//!   texture;
 //! * full resolution only when the current image is zoomed past fit;
 //! * a screen-fit request carries a [`FitSpec`]; a cached copy is re-decoded
 //!   when a resize, rotation or crop makes it too small for that spec;
@@ -15,12 +16,41 @@
 
 use pica_core::{DecodeLevel, DecodeTarget, FitSpec};
 
-/// How many neighbours on each side are kept warm.
-pub const WINDOW_RADIUS: usize = 2;
-/// Screen-fit is warmed for the whole window.
-pub const SCREENFIT_RADIUS: usize = WINDOW_RADIUS;
+/// Images kept warm ahead of the current one, in the direction of travel.
+pub const AHEAD: u64 = 3;
+/// Images kept warm behind it.
+pub const BEHIND: u64 = 1;
 /// Preview decode size for neighbours (physical pixels on the long edge).
 pub const PREVIEW_DIM: u32 = 320;
+
+/// The direction of the last move through the gallery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Heading {
+    #[default]
+    Forward,
+    Backward,
+}
+
+/// The images worth preparing, most urgent first: the current one, then those
+/// ahead in the direction of travel, then those behind (ADR-0006). `len` is the
+/// gallery size.
+pub fn window(current: u64, len: u64, heading: Heading) -> Vec<u64> {
+    if current >= len {
+        return Vec::new();
+    }
+    let away = |distance: u64, toward: Heading| match toward {
+        Heading::Forward => current.checked_add(distance).filter(|id| *id < len),
+        Heading::Backward => current.checked_sub(distance),
+    };
+    let behind = match heading {
+        Heading::Forward => Heading::Backward,
+        Heading::Backward => Heading::Forward,
+    };
+    std::iter::once(current)
+        .chain((1..=AHEAD).filter_map(|distance| away(distance, heading)))
+        .chain((1..=BEHIND).filter_map(|distance| away(distance, behind)))
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrefetchJob {
@@ -44,7 +74,7 @@ pub struct CachedCopy {
 #[derive(Debug, Clone, Copy)]
 pub struct PrefetchInput<'a> {
     pub current: u64,
-    /// Current window, including the current id (any order).
+    /// The [`window`], most urgent first, including the current id.
     pub window: &'a [u64],
     /// True when the view is zoomed beyond fit; full resolution is only useful
     /// then.
@@ -94,24 +124,17 @@ pub fn plan(
         });
     }
 
-    let mut neighbours: Vec<u64> = input
+    let neighbours: Vec<u64> = input
         .window
         .iter()
         .copied()
         .filter(|id| *id != input.current)
         .collect();
-    // Nearest neighbours first, then stable by id for deterministic tests.
-    neighbours.sort_by_key(|id| (id.abs_diff(input.current), *id));
 
     // Screen-fit first: when the user steps, this is the texture that makes the
     // new image sharp immediately. Previews are cheap and have higher queue
     // priority anyway.
-    jobs.extend(
-        neighbours
-            .iter()
-            .filter(|id| id.abs_diff(input.current) <= SCREENFIT_RADIUS as u64)
-            .filter_map(|id| screen_fit(*id)),
-    );
+    jobs.extend(neighbours.iter().filter_map(|id| screen_fit(*id)));
     for id in &neighbours {
         if copy(*id).is_none() {
             jobs.push(PrefetchJob {
@@ -178,7 +201,7 @@ mod tests {
     use pica_core::{CropRect, EditStack};
     use std::collections::HashMap;
 
-    static WINDOW: [u64; 5] = [0, 1, 2, 3, 4];
+    static WINDOW: [u64; 5] = [2, 3, 4, 5, 1];
 
     fn input(zoomed: bool) -> PrefetchInput<'static> {
         PrefetchInput {
@@ -344,15 +367,28 @@ mod tests {
     }
 
     #[test]
-    fn current_screen_fit_is_planned_before_neighbour_screen_fits() {
-        let jobs = plan_default(false);
-        let position = |wanted: u64| {
-            jobs.iter()
-                .position(|job| job.file_id == wanted && job.level == DecodeLevel::ScreenFit)
-                .unwrap()
-        };
-        assert!(position(2) < position(1));
-        assert!(position(1) < position(0));
+    fn screen_fits_are_planned_in_window_order() {
+        let order: Vec<u64> = plan_default(false)
+            .iter()
+            .filter(|job| job.level == DecodeLevel::ScreenFit)
+            .map(|job| job.file_id)
+            .collect();
+        assert_eq!(order, WINDOW);
+    }
+
+    #[test]
+    fn window_looks_mostly_ahead_in_the_direction_of_travel() {
+        assert_eq!(window(10, 100, Heading::Forward), [10, 11, 12, 13, 9]);
+        assert_eq!(window(10, 100, Heading::Backward), [10, 9, 8, 7, 11]);
+    }
+
+    #[test]
+    fn window_clips_at_both_ends() {
+        assert_eq!(window(0, 100, Heading::Forward), [0, 1, 2, 3]);
+        assert_eq!(window(99, 100, Heading::Forward), [99, 98]);
+        assert_eq!(window(1, 100, Heading::Backward), [1, 0, 2]);
+        assert_eq!(window(0, 1, Heading::Forward), [0]);
+        assert!(window(0, 0, Heading::Forward).is_empty());
     }
 
     #[test]
