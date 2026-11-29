@@ -13,6 +13,7 @@ pub mod color;
 pub mod decode;
 pub mod edit_session;
 pub mod error;
+pub mod export;
 pub mod fit;
 pub mod formats;
 pub mod image_buf;

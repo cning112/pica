@@ -61,6 +61,7 @@ crates/
     src/decode.rs            priority queue, worker pool, cancellation tokens
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
     src/edit_session.rs      binds edits to their image; debounce + flush policy
+    src/export.rs            bakes edits into a new JPEG/PNG file
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
@@ -69,6 +70,7 @@ crates/
     src/view.rs              fit / cursor-anchored zoom / pan clamp
     src/gallery.rs           directory scan, natural sort, window ids
     src/prefetch.rs          pure prefetch policy (what/which/quality)
+    src/exports.rs           background export threads
     src/selftest.rs          headless GPU verification
 ```
 
@@ -324,8 +326,9 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
   viewer usable immediately; Phase 3a introduces the index without changing the UI API.
 * **Crop rect is in the sidecar and shader but has no drag handles.** Exposure, contrast
   and rotation are fully wired.
-* **Export baker not implemented.** Sidecars remain non-destructive; there is no
-  "bake to JPEG/PNG" action yet.
+* **Export** writes a new file with edits baked in on the CPU
+  ([ADR-0009](docs/adr/0009-export-bakes-edits-on-the-cpu.md)); it converts to sRGB and
+  carries EXIF but not XMP/IPTC.
 * **Display P3 output** is future work; P3 input is converted to sRGB.
 * **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
   previews are decoded on demand rather than stored.
@@ -350,7 +353,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 | 2 | WGSL exposure/contrast/rotation/crop | done |
 | 2 | egui adjustment UI | done (crop handles pending) |
 | 2 | Debounced atomic sidecars | done |
-| 2 | Background export baker | not started |
+| 2 | Background export | done |
 | 3a | SQLite index + single writer | not started |
 | 3a | notify + reconciliation sweep | not started |
 | 3a | Virtualized thumbnail grid | not started |

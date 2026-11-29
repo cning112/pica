@@ -22,6 +22,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-# The tests also encode JPEG fixtures.
-image = { workspace = true, features = ["jpeg"] }
+image.workspace = true
 tempfile = "3"

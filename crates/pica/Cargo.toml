@@ -29,5 +29,5 @@ wgpu.workspace = true
 winit.workspace = true
 
 [dev-dependencies]
-image = { workspace = true, features = ["jpeg"] }
+image.workspace = true
 tempfile = "3"

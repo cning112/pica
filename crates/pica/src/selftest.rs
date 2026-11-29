@@ -11,8 +11,8 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Context, Result};
 use pica_core::decode::DecodeLevel;
-use pica_core::DecodeTarget;
-use pica_core::{CropRect, DecoderRegistry};
+use pica_core::export::bake;
+use pica_core::{CropRect, DecodeTarget, DecoderRegistry, EditStack, ImageBuf};
 
 use crate::gpu::ImageRenderer;
 
@@ -137,6 +137,53 @@ pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
     println!("crop max channel difference: {crop_diff}");
     if crop_diff > 4 {
         bail!("crop shader deviates from the expected mapping (max {crop_diff})");
+    }
+
+    // Every edit at once: what the shader shows must be what export writes
+    // (ADR-0009). The crop covers whole texels so the mapping is 1:1.
+    let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+    let edits = EditStack {
+        crop: CropRect {
+            x: (w / 4) as f32 / w as f32,
+            y: (h / 4) as f32 / h as f32,
+            width: cw as f32 / w as f32,
+            height: ch as f32 / h as f32,
+        },
+        rotation_quarters: 1,
+        exposure_ev: 0.7,
+        contrast: 1.3,
+        ..Default::default()
+    };
+    let baked = bake(
+        ImageBuf::from_rgba8(w, h, frame.pixels_rgba8.clone())?,
+        &edits,
+    );
+    let (bw, bh) = baked.dimensions();
+    let shown = render_frame(
+        &device,
+        &queue,
+        &renderer,
+        &frame,
+        bw,
+        bh,
+        edits.rotation_quarters,
+        edits.crop,
+        edits.exposure_ev,
+        edits.contrast,
+    )?;
+    let export_diff = baked
+        .rgba8()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(shown.as_chunks::<4>().0)
+        .filter(|(exported, _)| exported[3] == 255)
+        .flat_map(|(exported, screen)| (0..3).map(move |c| exported[c].abs_diff(screen[c])))
+        .max()
+        .unwrap_or(0);
+    println!("export max channel difference: {export_diff}");
+    if export_diff > 4 {
+        bail!("exported pixels differ from the rendered ones (max {export_diff})");
     }
 
     let image = image::RgbaImage::from_raw(frame.width, frame.height, identity)

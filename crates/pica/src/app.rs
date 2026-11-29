@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::exports::Exports;
 use crate::gallery::Gallery;
 use crate::gpu::{Gpu, ImageRenderer, TextureCache};
 use crate::prefetch::{self, CachedCopy};
@@ -41,6 +42,8 @@ pub enum UserEvent {
     DecodeReady,
     /// A sidecar write failed on the writer thread.
     SaveFailed,
+    /// An export thread has a result to collect.
+    ExportFinished,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +119,7 @@ pub struct PicaApp {
     planned_fit: Option<(u64, FitSpec)>,
     /// Physical size assumed for the window until the surface exists.
     expected_viewport: (u32, u32),
+    exports: Exports,
 }
 
 impl PicaApp {
@@ -180,6 +184,7 @@ impl PicaApp {
             resize_settle_at: None,
             planned_fit: None,
             expected_viewport: (1, 1),
+            exports: Exports::default(),
         }
     }
 
@@ -533,16 +538,36 @@ impl PicaApp {
 
     fn report_save_failures(&mut self) {
         for failure in self.edit_session.take_failures() {
-            let name = failure
-                .image
-                .file_name()
-                .unwrap_or(failure.image.as_os_str())
-                .to_string_lossy()
-                .into_owned();
             self.show_error(format!(
-                "Edits to {name} were not saved: {}",
+                "Edits to {} were not saved: {}",
+                file_name(&failure.image),
                 failure.message
             ));
+        }
+    }
+
+    /// Writes an edited copy of the current image on a background thread.
+    fn start_export(&mut self) {
+        let Some(source) = self.gallery.current().map(Path::to_path_buf) else {
+            return;
+        };
+        let edits = self.edit_session.stack().clone();
+        let proxy = self.proxy.clone();
+        let wake = move || {
+            let _ = proxy.send_event(UserEvent::ExportFinished);
+        };
+        let status = format!("Exporting {}…", file_name(&source));
+        self.exports
+            .start(self.registry.clone(), source, edits, wake);
+        self.set_status(status);
+    }
+
+    fn report_exports(&mut self) {
+        for result in self.exports.finished() {
+            match result {
+                Ok(path) => self.set_status(format!("Exported {}", file_name(&path))),
+                Err(message) => self.show_error(format!("Export failed: {message}")),
+            }
         }
     }
 
@@ -844,6 +869,7 @@ impl PicaApp {
         let screen = ctx.viewport_rect();
         let mut edited = false;
         let mut rotated = 0;
+        let mut export = false;
 
         let title = self
             .gallery
@@ -998,6 +1024,10 @@ impl PicaApp {
                                 *self.edit_session.stack_mut() = EditStack::default();
                                 edited = true;
                             }
+                            export = ui
+                                .button("Export")
+                                .on_hover_text("Save an edited copy (Cmd/Ctrl+E)")
+                                .clicked();
                         });
                     });
             });
@@ -1013,7 +1043,7 @@ impl PicaApp {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(
-                                "Left/Right navigate · scroll zoom · drag pan · F fit · 1:1 · R rotate · [ ] exposure · , . contrast · 0 reset · Esc quit",
+                                "Left/Right navigate · scroll zoom · drag pan · F fit · 1:1 · R rotate · [ ] exposure · , . contrast · 0 reset · Cmd/Ctrl+E export · Esc quit",
                             )
                             .size(11.0)
                             .color(MUTED),
@@ -1050,6 +1080,9 @@ impl PicaApp {
         if edited {
             self.mark_edited();
         }
+        if export {
+            self.start_export();
+        }
     }
 
     fn handle_key(&mut self, window: &Window, event: &winit::event::KeyEvent) {
@@ -1064,6 +1097,13 @@ impl PicaApp {
         }
         if cmd && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("m")) {
             window.set_minimized(true);
+            return;
+        }
+        if cmd && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("e")) {
+            // Auto-repeat would queue a copy per tick.
+            if !event.repeat {
+                self.start_export();
+            }
             return;
         }
 
@@ -1214,6 +1254,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
         match event {
             UserEvent::DecodeReady => self.drain_decode_results(),
             UserEvent::SaveFailed => self.report_save_failures(),
+            UserEvent::ExportFinished => self.report_exports(),
         }
         self.request_redraw();
     }
@@ -1435,11 +1476,20 @@ impl ApplicationHandler<UserEvent> for PicaApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // An export cut off half way would leave an empty file behind.
+        self.exports.wait();
         self.edit_session.shutdown();
         if let Some(decode) = self.decode.as_mut() {
             decode.shutdown();
         }
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn copy_of(level: DecodeLevel, frame: &DecodedFrame) -> CachedCopy {

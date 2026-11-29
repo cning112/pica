@@ -210,6 +210,29 @@ impl ImageBuf {
         }
     }
 
+    /// The `width` × `height` region starting at `(x, y)`, clipped to the image.
+    pub fn cropped(self, x: u32, y: u32, width: u32, height: u32) -> Self {
+        let (src_w, src_h) = self.dimensions();
+        let x = x.min(src_w);
+        let y = y.min(src_h);
+        let (width, height) = (width.min(src_w - x), height.min(src_h - y));
+        if (width, height) == (src_w, src_h) {
+            return self;
+        }
+        let stride = self.stride();
+        let row_bytes = width as usize * CHANNELS;
+        let mut out = Vec::with_capacity(row_bytes * height as usize);
+        for row in y..y + height {
+            let from = row as usize * stride + x as usize * CHANNELS;
+            out.extend_from_slice(&self.rgba8[from..from + row_bytes]);
+        }
+        Self {
+            width,
+            height,
+            rgba8: out,
+        }
+    }
+
     /// Shrinks by a whole factor, averaging each `factor` × `factor` block (less
     /// at the right and bottom edges). The result is `ceil(side / factor)` on
     /// each side. Colour is weighted by alpha, so hidden colour under
