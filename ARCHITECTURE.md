@@ -63,13 +63,19 @@ crates/
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
     src/edit_session.rs      binds edits to their image; debounce + flush policy
     src/export.rs            bakes edits into a new JPEG/PNG file
+    src/protect.rs           where writing is refused
   pica/                      desktop binary
     src/main.rs              CLI
     src/app.rs               winit application, input, decode orchestration, egui HUD
     src/gpu.rs               surface/device, image pipeline, texture cache
     src/shaders/image.wgsl   linear-light image shader
     src/view.rs              fit / cursor-anchored zoom / pan clamp
-    src/gallery.rs           directory scan, natural sort, window ids
+    src/gallery.rs           open photos, cursor, natural sort
+    src/scan.rs              recursive folder walk and what it skipped
+    src/failures.rs          which photos failed to decode
+    src/chrome.rs            when overlay controls are visible
+    src/commands.rs          commands and their key bindings
+    src/diagnostics.rs       log file and panic report
     src/prefetch.rs          pure prefetch policy (what/which/quality)
     src/exports.rs           background export threads
     src/selftest.rs          headless GPU verification
@@ -81,6 +87,9 @@ colour, caching, sidecars and (soon) indexing can be tested headlessly.
 ---
 
 ## 4. Data flow
+
+The window draws only when something changes: input, a decode result, a timer (hiding
+controls, expiring a message, saving edits) or a repaint egui asked for.
 
 ```mermaid
 flowchart LR
@@ -229,6 +238,9 @@ surface today.
   its `fsync` completes reads the queued stack, not a stale sidecar.
 * A failed write is shown to the user and the edit stack is kept for the session
   ([ADR-0004](docs/adr/0004-report-failed-sidecar-writes.md)).
+* A save is refused over a sidecar that is damaged or from a newer schema version, and
+  inside photo library packages
+  ([ADR-0011](docs/adr/0011-never-overwrite-what-pica-cannot-read.md)).
 * Originals are never modified. Unknown JSON fields are ignored by serde; values are
   clamped on load and before every save.
 
@@ -280,7 +292,7 @@ Borderless (`decorations: false`) dark window with an in-app title bar. Drag the
 
 | Thread | Responsibility |
 |---|---|
-| winit/main | input, egui, GPU submit/present, cache bookkeeping |
+| winit/main | folder scan, input, egui, GPU submit/present, cache bookkeeping |
 | `pica-decode-N` (2–6) | header parse, decode, orientation, ICC, result send |
 | `pica-sidecar-writer` | atomic JSON writes and fsync |
 | `pica-export` (per export) | full decode, bake, encode, write |
@@ -316,8 +328,9 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 
 ## 9. Deliberate decisions / limitations
 
-* **One path per launch / drag-and-drop.** No native file dialog yet; directories are
-  scanned directly. This keeps Phase 1 dependency-light.
+* **One path per launch / drag-and-drop.** Folders are scanned directly, on the UI
+  thread, with a bounded walk
+  ([ADR-0013](docs/adr/0013-open-folders-recursively-and-explain.md)).
 * **No database in Phase 1.** A directory scan is fast enough for MVP and makes the
   viewer usable immediately; Phase 3a introduces the index without changing the UI API.
 * **Crop rect is in the sidecar and shader but has no drag handles.** Exposure, contrast

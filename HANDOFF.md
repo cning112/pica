@@ -22,7 +22,11 @@ cargo run -p pica-core --example make_samples
 What works:
 
 * borderless dark window, drag the top strip to move, `Close`/`Esc` to quit;
-* folder scan with natural sorting, keyboard navigation, drag-and-drop of a file/folder;
+* recursive folder scan with natural sorting and a report of what was skipped, system open
+  dialog, drag-and-drop, keyboard navigation;
+* controls that hide when idle, a shortcut sheet, drawing only on change;
+* decode failures shown on their own photo; refused writes over unreadable sidecars and
+  inside photo libraries; a log file and panic report; a macOS app bundle;
 * JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, EXIF orientation, ICC → sRGB;
 * three-tier decode queue with priority, cancellation, coalescing and panic containment;
 * prefetch three ahead and one behind, started before the window exists;
@@ -64,7 +68,7 @@ With the screen unlocked, launch to sharp for the camera JPEG went from about 36
 ## Commands
 
 ```bash
-cargo test --workspace                 # 131 tests, no GPU required
+cargo test --workspace                 # no GPU required
 cargo clippy --workspace --all-targets # clean
 cargo run -p pica -- --selftest samples/gradient.jpg --out /tmp/pica.png
 RUST_LOG=info cargo run -p pica -- samples/gradient.jpg
@@ -127,26 +131,25 @@ If `~/.cargo` is not writable (sandboxed agent), build with
 
 ## Open work towards production
 
-In suggested order.
+[`docs/RELEASE.md`](docs/RELEASE.md) is the list: user journeys, which are proposed as
+required for 1.0, and whether each has been tried. Update it in the same change as the
+journey it describes. Notes for what is left:
 
-1. **Real windows on Windows and Linux.** CI runs the tests there but has never shown a
-   window on either.
-2. **Installable builds.** A macOS app bundle, release archives for all three platforms,
-   and an icon. Signing and notarisation need an Apple developer certificate. A bundle
-   also needs a native open dialog, and "Open With" from Finder needs an open-file event
-   handler, which `winit` 0.30 does not provide.
-3. **Held-key speed for Display P3 photos** (typical of iPhones): a screen-size decode
-   still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
-   records the trade-off).
-4. **Crop handles.** Data model, shader, sizing and export already support crop.
-5. **Diagnostics.** A log file and panic report; a GUI launch currently loses stderr.
-6. **GPU robustness.** Device loss and out-of-memory are not handled; the device is
-   created with default limits, so images wider than 8192 px are downscaled for upload.
-7. **Library** (Phase 3a, below), which also covers rescanning the open folder: new
-   files, including exports, appear only after reopening it. The scan is synchronous
-   (about 150 ms for 20,000 files).
-8. **Memory.** Several very large non-JPEG files decode at full size concurrently, so
-   peak memory can reach gigabytes.
+* **Real windows on Windows and Linux.** CI runs the tests there but has never shown a
+  window on either. Their borderless windows probably cannot be resized by the edges.
+* **Signing and notarisation** need an Apple developer certificate.
+* **"Open With" from Finder** needs an open-file event, which `winit` 0.30 does not provide.
+* **Held-key speed for Display P3 photos** (typical of iPhones): a screen-size decode
+  still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
+  records the trade-off).
+* **Crop handles.** Data model, shader, sizing and export already support crop.
+* **GPU robustness.** Device loss and out-of-memory are not handled; the device is
+  created with default limits, so images wider than 8192 px are downscaled for upload.
+* **Library** (Phase 3a, below), which also covers rescanning the open folder: new
+  files, including exports, appear only after reopening it. The scan runs on the UI
+  thread, bounded to 100,000 entries.
+* **Memory.** Several very large non-JPEG files decode at full size concurrently, so
+  peak memory can reach gigabytes.
 
 ## Library milestone: Phase 3a (index + virtual gallery)
 

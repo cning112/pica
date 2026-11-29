@@ -10,11 +10,16 @@ never rewritten. It contains no code or assets from Picasa.
 
 ![Pica showing a test image](docs/screenshot.png)
 
-> **Status: early development.** The viewer and basic adjustments work. It has been
-> developed and tested on macOS (Apple Silicon); there are no prebuilt downloads yet.
+> **Status: early development, not yet production ready.** Windows have only been tried on
+> macOS (Apple Silicon), and there are no published downloads.
+> [The release checklist](docs/RELEASE.md) shows what works and what is missing.
 
 ## Features
 
+* **Opens whole folders.** Subfolders are included, and Pica says what it had to skip
+  (HEIC, AVIF, RAW, photo libraries).
+* **The photo comes first.** Controls appear when the pointer moves and then get out of the
+  way. Press `?` for the shortcuts.
 * **Fast folder browsing.** The current photo and two on each side are decoded and uploaded
   ahead of time. An embedded thumbnail appears first, then a version sized for the window;
   full resolution is decoded only when you zoom in.
@@ -26,8 +31,10 @@ never rewritten. It contains no code or assets from Picasa.
   `photo.jpg.sidecar.json`, written atomically. Your photo is never modified.
 * **Export.** `Cmd`/`Ctrl` + `E` writes `photo-edited.jpg` (or `.png`) beside the original
   with the edits applied, keeping EXIF data for JPEGs. Nothing is overwritten.
-* **Robust against bad files.** A corrupt file shows an error without stopping the viewer.
-  Decodes over 120 megapixels and files over 250 megapixels are refused.
+* **Robust against bad files.** A corrupt file says why on its own page without stopping
+  the viewer. Decodes over 120 megapixels and files over 250 megapixels are refused.
+* **Careful with your files.** Pica won't overwrite a sidecar it can't read, and writes
+  nothing inside an Apple Photos, Aperture or Lightroom library.
 * **Capped caches.** Decoded images are cached up to 512 MB and GPU textures up to 256 MB.
 
 ## Install
@@ -35,20 +42,31 @@ never rewritten. It contains no code or assets from Picasa.
 You need [Rust](https://rustup.rs) 1.95 or newer and a GPU that supports Metal,
 Vulkan or DirectX 12.
 
-```bash
-cargo install --locked --git https://github.com/cning112/pica pica
-pica ~/Pictures
-```
-
-Or run it from a clone:
+On macOS, build an app you can double-click:
 
 ```bash
 git clone https://github.com/cning112/pica
 cd pica
-cargo run --release -p pica -- path/to/photo-or-folder
+./scripts/bundle-macos.sh      # target/Pica.app
 ```
 
-Starting `pica` without a path opens an empty window; drag a file or folder onto it.
+CI attaches the same bundle to each of its runs. It is not signed with a Developer ID, so
+macOS blocks a downloaded copy until you allow it in System Settings → Privacy & Security.
+
+Anywhere, install the command:
+
+```bash
+cargo install --locked --git https://github.com/cning112/pica pica
+pica path/to/photo-or-folder
+```
+
+Without a path, `pica` opens a window with buttons to choose a folder or photo; you can also
+drop one onto it.
+
+## Apple Photos
+
+Pica can't open the Photos library. In Photos, select pictures and use
+**File → Export** to save them as JPEG in an ordinary folder, then open that folder.
 
 ## Keys and mouse
 
@@ -65,13 +83,20 @@ Starting `pica` without a path opens an empty window; drag a file or folder onto
 | `[` / `]` | exposure −/+ (0.1 EV) |
 | `,` / `.` | contrast −/+ |
 | `0` | reset all adjustments |
+| `Cmd`/`Ctrl` + `O` | open a folder (add `Shift` for a single photo) |
 | `Cmd`/`Ctrl` + `E` | export an edited copy |
-| `F11` | fullscreen |
-| `Esc`, `Cmd`/`Ctrl` + `Q` or `W` | quit |
+| `Ctrl` + `Cmd` + `F`, `F11` | full screen |
+| `?` | show the shortcuts |
+| `Esc` | close the shortcuts, leave full screen, then quit |
+| `Cmd`/`Ctrl` + `Q` or `W` | quit |
 | `Cmd`/`Ctrl` + `M` | minimise |
 | drag the top strip | move the borderless window |
 
 Exposure, contrast and rotation controls are also in the bottom-right panel.
+
+If something goes wrong, the log is in `~/Library/Logs/Pica` (macOS),
+`%LOCALAPPDATA%\Pica\logs` (Windows) or `~/.local/state/pica` (Linux). It stays on your
+computer.
 
 ## Not there yet
 

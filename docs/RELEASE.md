@@ -37,5 +37,5 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | F2 | find out why Pica did not start or crashed | 1.0 | pass | log file and failed-start exit tried; the dialog not yet seen |
 | F3 | keep using Pica after the GPU is reset | 1.0 | unverified | device loss is not handled |
 | **Install** | | | | |
-| I1 | download Pica and double-click it | 1.0 | missing | build from source only |
+| I1 | download Pica and double-click it | 1.0 | unverified | the macOS app builds and launches; only CI artifacts, no published release |
 | I2 | run it without security warnings | 1.0 | missing | needs an Apple developer certificate |
