@@ -57,6 +57,21 @@ jobs:
           name: selftest-${{ matrix.os }}
           path: selftest.png
 
+  window:
+    name: Window (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install a display, a window manager and a software Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 xvfb openbox xdotool x11-utils \
+            libxkbcommon-x11-0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p pica
+      - run: ./scripts/test-linux-window.sh
+
   bundle:
     name: macOS app
     runs-on: macos-latest

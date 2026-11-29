@@ -109,7 +109,8 @@ videos are not shown, and only the system photo library can be opened.
 | `Esc` | close the shortcuts, leave full screen, then quit |
 | `Cmd`/`Ctrl` + `Q` or `W` | quit |
 | `Cmd`/`Ctrl` + `M` | minimise |
-| drag the top strip | move the borderless window |
+| drag the top strip, double-click it | move the window, maximise or restore it |
+| drag an edge or corner | resize the window |
 
 Exposure, contrast and rotation controls are also in the bottom-right panel.
 

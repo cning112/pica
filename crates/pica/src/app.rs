@@ -24,10 +24,11 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::chrome::Chrome;
 use crate::commands::{command_for, Command};
+use crate::edges;
 use crate::exports::Exports;
 use crate::failures::Failures;
 use crate::files;
@@ -66,6 +67,9 @@ const FOLDER_SETTLE: Duration = Duration::from_millis(400);
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 /// Pause before each scripted smoke command, long enough for a decode.
 const SMOKE_STEP: Duration = Duration::from_millis(350);
+const DOUBLE_CLICK: Duration = Duration::from_millis(350);
+/// Pointer travel, in logical pixels, that turns a press into a drag.
+const DRAG_THRESHOLD: f32 = 4.0;
 /// Size of a new window, in logical pixels.
 const DEFAULT_WINDOW: LogicalSize<f64> = LogicalSize::new(1280.0, 860.0);
 
@@ -172,6 +176,13 @@ pub struct PicaApp {
     library_edits: PathBuf,
 
     cursor: Option<Pos2>,
+    /// The window edge under the pointer, whose cursor is showing.
+    edge: Option<ResizeDirection>,
+    /// The last press on the title strip, to notice a double-click.
+    title_click: Option<Instant>,
+    /// Where the title strip was pressed, until the pointer moves enough to
+    /// mean a drag.
+    title_press: Option<Pos2>,
     modifiers: ModifiersState,
     /// The command running now comes from a key being held down.
     key_repeating: bool,
@@ -268,6 +279,9 @@ impl PicaApp {
             edit_session,
             library_edits: platform::library_edits_dir(),
             cursor: None,
+            edge: None,
+            title_click: None,
+            title_press: None,
             modifiers: ModifiersState::empty(),
             key_repeating: false,
             last_click: None,
@@ -1890,6 +1904,45 @@ impl PicaApp {
         });
     }
 
+    /// Shows a resize cursor while the pointer is on a frameless edge.
+    fn track_edge(&mut self, window: &Window, position: Pos2) {
+        let size = window.inner_size();
+        let margin = edges::MARGIN * window.scale_factor() as f32;
+        let edge = (!self.fullscreen && !window.is_maximized())
+            .then(|| {
+                let size = (size.width as f32, size.height as f32);
+                edges::at((position.x, position.y), size, margin)
+            })
+            .flatten();
+        // macOS shows its own cursors at the edges.
+        if edge != self.edge && !cfg!(target_os = "macos") {
+            window.set_cursor(edge.map_or(CursorIcon::Default, edges::cursor));
+        }
+        self.edge = edge;
+    }
+
+    /// A press on the title strip may begin a drag of the window; a second one
+    /// soon after maximises or restores it.
+    fn press_title_strip(&mut self, window: &Window, position: Pos2) {
+        let now = Instant::now();
+        let double = self
+            .title_click
+            .is_some_and(|before| now.duration_since(before) < DOUBLE_CLICK);
+        if double {
+            self.title_click = None;
+            window.set_maximized(!window.is_maximized());
+            return;
+        }
+        self.title_click = Some(now);
+        // macOS wants the press itself. Elsewhere a system drag takes the
+        // pointer, and with it the second click, so wait for movement.
+        if cfg!(target_os = "macos") {
+            let _ = window.drag_window();
+        } else {
+            self.title_press = Some(position);
+        }
+    }
+
     fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
         if let Some(window) = &self.window {
@@ -2034,6 +2087,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(Pos2::new(position.x as f32, position.y as f32));
                 self.chrome.poke(Instant::now());
+                self.track_edge(&window, Pos2::new(position.x as f32, position.y as f32));
+                let moved = DRAG_THRESHOLD * window.scale_factor() as f32;
+                if self.title_press.is_some_and(|from| {
+                    (Pos2::new(position.x as f32, position.y as f32) - from).length() > moved
+                }) {
+                    self.title_press = None;
+                    self.title_click = None;
+                    let _ = window.drag_window();
+                }
                 if !self.chrome_drawn {
                     window.request_redraw();
                 }
@@ -2062,12 +2124,15 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                             && position.x > width - 150.0 * scale
                             && position.y < top_bar;
 
-                        if position.y < top_bar && !over_close_button {
-                            let _ = window.drag_window();
+                        if let Some(edge) = self.edge {
+                            // macOS resizes by itself and says it cannot.
+                            let _ = window.drag_resize_window(edge);
+                        } else if position.y < top_bar && !over_close_button {
+                            self.press_title_strip(&window, position);
                         } else if !consumed {
                             let now = Instant::now();
                             let double_click = self.last_click.is_some_and(|(when, where_)| {
-                                now.duration_since(when) < Duration::from_millis(350)
+                                now.duration_since(when) < DOUBLE_CLICK
                                     && (where_ - position).length() < 8.0 * scale
                             });
                             self.last_click = Some((now, position));
@@ -2089,6 +2154,7 @@ impl ApplicationHandler<UserEvent> for PicaApp {
                         }
                     }
                     ElementState::Released => {
+                        self.title_press = None;
                         self.view.end_drag();
                     }
                 }

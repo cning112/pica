@@ -11,6 +11,7 @@ mod app;
 mod chrome;
 mod commands;
 mod diagnostics;
+mod edges;
 mod exports;
 mod failures;
 mod files;

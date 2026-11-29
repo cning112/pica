@@ -82,6 +82,7 @@ crates/
     src/scan.rs              recursive folder walk and what it skipped
     src/watch.rs             change events for the open folder
     src/files.rs             system trash and file manager
+    src/edges.rs             resizing the frameless window
     src/failures.rs          which photos failed to decode
     src/platform.rs          what each platform adds; where data lives
     src/folder_library.rs    a folder posing as a library, for tests
@@ -277,7 +278,8 @@ SQLite and background compaction when a block exceeds 30% dead bytes.
 Borderless (`decorations: false`) dark window with an in-app title bar. Drag the top
 46 px strip to move the window; `Close` / `Cmd+Q` quit; `Esc` steps back and then quits;
 `F11` or `Ctrl+Cmd+F` toggles fullscreen;
-`Cmd+M` minimises. No per-pixel transparent overlay or click-through hit-testing.
+`Cmd+M` minimises. Edges resize and a double-click on the strip maximises
+([ADR-0026](docs/adr/0026-the-borderless-window-resizes-itself.md)). No per-pixel transparent overlay or click-through hit-testing.
 
 ---
 

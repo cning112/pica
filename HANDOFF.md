@@ -44,8 +44,10 @@ What works:
 
 `.github/workflows/ci.yml` (ADR-0002) runs on pull requests, pushes to `main`, weekly and
 on manual dispatch: format, Clippy and tests on macOS, Linux and Windows; the GPU
-self-test on macOS, and on Linux with Mesa's software Vulkan driver; a check with the
-minimum Rust version; and `cargo audit`. No job opens a real window.
+self-test on macOS, and on Linux with Mesa's software Vulkan driver; a real X11 window on
+Linux (`scripts/test-linux-window.sh`: resize, maximise, move, step, quit); a macOS app
+bundle; a check with the minimum Rust version; and `cargo audit`. No job opens a window on
+macOS or Windows.
 
 ## Measured performance
 
@@ -138,8 +140,7 @@ If `~/.cargo` is not writable (sandboxed agent), build with
 required for 1.0, and whether each has been tried. Update it in the same change as the
 journey it describes. Notes for what is left:
 
-* **Real windows on Windows and Linux.** CI runs the tests there but has never shown a
-  window on either. Their borderless windows probably cannot be resized by the edges.
+* **A real window on Windows.** CI runs the tests there but nothing has shown a window.
 * **Signing and notarisation** need an Apple developer certificate.
 * **Held-key speed for Display P3 photos** (typical of iPhones): a screen-size decode
   still takes longer than the 100 ms of lead. libjpeg-turbo is the candidate (ADR-0005
