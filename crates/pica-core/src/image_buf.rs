@@ -210,6 +210,51 @@ impl ImageBuf {
         }
     }
 
+    /// Shrinks by a whole factor, averaging each `factor` × `factor` block (less
+    /// at the right and bottom edges). The result is `ceil(side / factor)` on
+    /// each side. Colour is weighted by alpha, so hidden colour under
+    /// transparent pixels does not bleed in.
+    pub fn reduced(self, factor: u32) -> Self {
+        if factor <= 1 {
+            return self;
+        }
+        let (src_w, src_h) = self.dimensions();
+        let (dst_w, dst_h) = (src_w.div_ceil(factor), src_h.div_ceil(factor));
+        let src = &self.rgba8;
+        let mut out = vec![0u8; dst_w as usize * dst_h as usize * CHANNELS];
+        out.par_chunks_mut((dst_w as usize * CHANNELS).max(1))
+            .enumerate()
+            .for_each(|(row, pixels)| {
+                let top = row as u32 * factor;
+                for (column, pixel) in pixels.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+                    let left = column as u32 * factor;
+                    let (mut colour, mut alpha, mut count) = ([0u32; 3], 0u32, 0u32);
+                    for y in top..src_h.min(top + factor) {
+                        for x in left..src_w.min(left + factor) {
+                            let at = (y as usize * src_w as usize + x as usize) * CHANNELS;
+                            let a = u32::from(src[at + 3]);
+                            for (sum, value) in colour.iter_mut().zip(&src[at..at + 3]) {
+                                *sum += u32::from(*value) * a;
+                            }
+                            alpha += a;
+                            count += 1;
+                        }
+                    }
+                    // A fully transparent block has no colour to keep.
+                    for (to, sum) in pixel.iter_mut().zip(colour) {
+                        *to = (sum + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+                    }
+                    pixel[3] = ((alpha + count / 2) / count.max(1)) as u8;
+                }
+            });
+
+        Self {
+            width: dst_w,
+            height: dst_h,
+            rgba8: out,
+        }
+    }
+
     /// Rotates by whole 90° steps (positive = clockwise) without touching EXIF.
     /// Used by the editor's non-destructive rotation control.
     pub fn rotated_quarters(self, quarters: i32) -> Self {

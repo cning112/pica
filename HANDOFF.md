@@ -34,7 +34,7 @@ What works:
 * headless GPU selftest with pixel-exact rotation/crop assertions.
 
 Not built yet: crop drag handles, export baker, SQLite index, filesystem watcher,
-virtual thumbnail grid, thumbnail pack store, HEIC/RAW decoders, Display P3 output.
+virtual thumbnail grid, thumbnail pack store, HEIC/AVIF/RAW decoders, Display P3 output.
 
 ## Recently fixed (architecture review)
 

@@ -425,11 +425,12 @@ fn worker_loop(
         let result = decode_contained(&registry, &queued.task);
         let elapsed = started.elapsed();
 
-        // The result may have become stale while it was being computed.
-        if queued.task.is_cancelled() {
+        // The result may have become stale while it was being computed. A format
+        // with no quick preview has nothing to report either.
+        let Some(result) = result.transpose().filter(|_| !queued.task.is_cancelled()) else {
             retire(&shared, key, &token);
             continue;
-        }
+        };
         if let Err(error) = &result {
             if error.is_cancelled() {
                 retire(&shared, key, &token);
@@ -468,7 +469,7 @@ fn retire(shared: &Shared, key: TaskKey, token: &Arc<AtomicBool>) {
 /// Runs one job so that a panicking decoder costs that image only (ADR-0003).
 /// Decoders share no mutable state with the service, so unwinding past one
 /// cannot leave anything inconsistent.
-fn decode_contained(registry: &DecoderRegistry, task: &DecodeTask) -> Result<DecodedFrame> {
+fn decode_contained(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Option<DecodedFrame>> {
     panic::catch_unwind(AssertUnwindSafe(|| decode_task(registry, task))).unwrap_or_else(
         |payload| {
             let reason = payload
@@ -484,27 +485,20 @@ fn decode_contained(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Dec
     )
 }
 
-fn decode_task(registry: &DecoderRegistry, task: &DecodeTask) -> Result<DecodedFrame> {
+/// `Ok(None)`: there is no quick preview for this file.
+fn decode_task(registry: &DecoderRegistry, task: &DecodeTask) -> Result<Option<DecodedFrame>> {
     let decoder = registry
         .decoder_for(&task.path)
         .ok_or_else(|| PicaError::Unsupported(task.path.display().to_string()))?;
 
     match task.level {
-        DecodeLevel::Preview => {
-            match decoder.decode_fast_preview(&task.path, &task.cancel_token)? {
-                Some(frame) => Ok(frame),
-                None => {
-                    let mut frame =
-                        decoder.decode_scaled(&task.path, task.target, &task.cancel_token)?;
-                    frame.is_preview = true;
-                    Ok(frame)
-                }
-            }
-        }
-        DecodeLevel::ScreenFit => {
-            decoder.decode_scaled(&task.path, task.target, &task.cancel_token)
-        }
-        DecodeLevel::FullRes => decoder.decode_full(&task.path, &task.cancel_token),
+        DecodeLevel::Preview => decoder.decode_fast_preview(&task.path, &task.cancel_token),
+        DecodeLevel::ScreenFit => decoder
+            .decode_scaled(&task.path, task.target, &task.cancel_token)
+            .map(Some),
+        DecodeLevel::FullRes => decoder
+            .decode_full(&task.path, &task.cancel_token)
+            .map(Some),
     }
 }
 
@@ -803,6 +797,27 @@ mod tests {
         // The failed request's slot was released, so it can be asked again.
         svc.submit(boom());
         assert!(wait().result.is_err());
+    }
+
+    #[test]
+    fn a_format_without_a_quick_preview_delivers_nothing_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        // Never read: the preview is declined before the file is opened.
+        std::fs::write(&path, b"").unwrap();
+        let svc = DecodeService::new(
+            Arc::new(DecoderRegistry::new_default()),
+            Some(1),
+            Arc::new(|| {}),
+        );
+        let preview =
+            || DecodeTask::new(1, &path, DecodeLevel::Preview, DecodeTarget::LongEdge(320));
+        svc.submit(preview());
+        assert!(svc.recv_timeout(Duration::from_millis(300)).is_none());
+        // The slot was released, so asking again is accepted and also quiet.
+        svc.submit(preview());
+        assert!(svc.recv_timeout(Duration::from_millis(100)).is_none());
+        assert!(svc.shared.active.lock().unwrap().is_empty());
     }
 
     #[test]

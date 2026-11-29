@@ -9,18 +9,19 @@ never rewritten. It contains no code or assets from Picasa.
 ![Pica showing a test image](docs/screenshot.png)
 
 > **Status: early development.** The viewer and basic adjustments work. It has been
-> developed and tested on macOS (Apple Silicon) only, there are no prebuilt downloads
-> yet, and JPEG is the only supported format.
+> developed and tested on macOS (Apple Silicon); there are no prebuilt downloads yet.
 
 ## Features
 
 * **Fast folder browsing.** The current photo and two on each side are decoded and uploaded
   ahead of time. An embedded thumbnail appears first, then a version sized for the window;
   full resolution is decoded only when you zoom in.
+* **Common formats.** JPEG, PNG, GIF (first frame), WebP, BMP and TIFF, with transparency
+  shown over a checkerboard. JPEG is the fastest, since it can be decoded at reduced size.
 * **Correct colour and geometry.** Embedded ICC profiles (such as Display P3) are converted
   to sRGB, adjustments run in linear light, and all eight EXIF orientations are honoured.
 * **Non-destructive edits.** Exposure, contrast and rotation are saved next to the photo in
-  `photo.jpg.sidecar.json`, written atomically. Your JPEG is never modified.
+  `photo.jpg.sidecar.json`, written atomically. Your photo is never modified.
 * **Robust against bad files.** A corrupt file shows an error without stopping the viewer.
   Decodes over 120 megapixels and files over 250 megapixels are refused.
 * **Capped caches.** Decoded images are cached up to 512 MB and GPU textures up to 256 MB.
@@ -69,7 +70,7 @@ Exposure, contrast and rotation controls are also in the bottom-right panel.
 
 ## Not there yet
 
-Other formats (PNG, WebP, HEIC, RAW), a thumbnail grid and library, crop handles (the
+HEIC, AVIF and camera RAW, a thumbnail grid and library, crop handles (the
 data model and renderer already support crop), exporting edited copies, wide-gamut output,
 and packaged releases. [HANDOFF.md](HANDOFF.md) tracks the plan.
 

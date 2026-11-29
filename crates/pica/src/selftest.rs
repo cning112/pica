@@ -123,14 +123,17 @@ pub fn run(image_path: &Path, output_path: &Path) -> Result<()> {
 
     // Rotation is a pure UV transform: rotating a 90° step must be pixel-exact
     // (within linear-sampling rounding) against the CPU-rotated coordinate map.
-    let rotation_diff = max_rotation_diff(&identity, w, h, &rotated);
+    // Only opaque pixels are compared: the checkerboard behind transparent ones
+    // is fixed to the screen and rightly does not rotate.
+    let source = &frame.pixels_rgba8;
+    let rotation_diff = max_rotation_diff(source, &identity, w, h, &rotated);
     println!("rotation max channel difference: {rotation_diff}");
     if rotation_diff > 4 {
         bail!("90° rotation shader deviates from the expected mapping (max {rotation_diff})");
     }
 
     // A 50% crop rendered at half size is a 1:1 texel mapping.
-    let crop_diff = max_crop_diff(&identity, w, h, &cropped);
+    let crop_diff = max_crop_diff(source, &identity, w, h, &cropped);
     println!("crop max channel difference: {crop_diff}");
     if crop_diff > 4 {
         bail!("crop shader deviates from the expected mapping (max {crop_diff})");
@@ -264,13 +267,22 @@ fn render_frame(
     Ok(pixels)
 }
 
-fn max_rotation_diff(identity: &[u8], width: u32, height: u32, rotated: &[u8]) -> u8 {
+fn max_rotation_diff(
+    source: &[u8],
+    identity: &[u8],
+    width: u32,
+    height: u32,
+    rotated: &[u8],
+) -> u8 {
     let mut max_diff = 0u8;
     for x in 0..height {
         for y in 0..width {
             // rotated(x, y) should equal identity(y, height - 1 - x).
             let src = ((height as usize - 1 - x as usize) * width as usize + y as usize) * 4;
             let dst = ((y as usize) * height as usize + x as usize) * 4;
+            if source[src + 3] != 255 {
+                continue;
+            }
             for c in 0..3 {
                 let diff = identity[src + c].abs_diff(rotated[dst + c]);
                 max_diff = max_diff.max(diff);
@@ -280,7 +292,7 @@ fn max_rotation_diff(identity: &[u8], width: u32, height: u32, rotated: &[u8]) -
     max_diff
 }
 
-fn max_crop_diff(identity: &[u8], width: u32, height: u32, cropped: &[u8]) -> u8 {
+fn max_crop_diff(source: &[u8], identity: &[u8], width: u32, height: u32, cropped: &[u8]) -> u8 {
     let half_w = (width / 2).max(1);
     let half_h = (height / 2).max(1);
     let mut max_diff = 0u8;
@@ -288,6 +300,9 @@ fn max_crop_diff(identity: &[u8], width: u32, height: u32, cropped: &[u8]) -> u8
         for x in 0..half_w {
             let src = ((y as usize) * width as usize + x as usize) * 4;
             let dst = ((y as usize) * half_w as usize + x as usize) * 4;
+            if source[src + 3] != 255 {
+                continue;
+            }
             for c in 0..3 {
                 let diff = identity[src + c].abs_diff(cropped[dst + c]);
                 max_diff = max_diff.max(diff);

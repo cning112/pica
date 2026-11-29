@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
+image.workspace = true
 jpeg-decoder.workspace = true
 kamadak-exif.workspace = true
 lru.workspace = true
@@ -21,5 +22,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# The tests also encode JPEG fixtures.
+image = { workspace = true, features = ["jpeg"] }
 tempfile = "3"

@@ -33,6 +33,7 @@ from public formats (JPEG/EXIF/ICC) and documented APIs.
 | GPU | `wgpu` 30, WGSL |
 | Overlay UI | `egui` 0.37 + `egui-wgpu` + `egui-winit` |
 | JPEG | `jpeg-decoder` 0.3 (DCT shrink-on-load: 1/8, 1/4, 1/2, 1) |
+| Other raster formats | `image` 0.25, averaged down ([ADR-0008](docs/adr/0008-raster-formats-through-the-image-crate.md)) |
 | EXIF | `kamadak-exif` + a small TIFF walker for IFD1 thumbnails |
 | Colour | `qcms` 0.3 |
 | Sidecars | `serde` + `serde_json` |
@@ -55,6 +56,7 @@ crates/
     src/color.rs             ICC → sRGB transform (qcms), chunked cancellation
     src/formats/mod.rs       FormatDecoder trait, registry, DecodedFrame
     src/formats/jpeg.rs      DCT-scaled/full/preview JPEG decode
+    src/formats/raster.rs    PNG, GIF, WebP, BMP, TIFF via `image`
     src/cache.rs             byte-budgeted LRU
     src/decode.rs            priority queue, worker pool, cancellation tokens
     src/sidecar.rs           EditStack schema, atomic persistence, writer thread
@@ -327,7 +329,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 * **Display P3 output** is future work; P3 input is converted to sRGB.
 * **Thumbnail compression** for the Phase 3 pack store is not yet implemented; current
   previews are decoded on demand rather than stored.
-* **JPEG only.** The `FormatDecoder` registry is ready for PNG/WebP/HEIF/RAW decoders.
+* **No HEIC, AVIF or RAW.** The `FormatDecoder` registry is where they would be added.
 * **Full resolution is a zoom action.** Pica does not decode every step at full size; the
   fit view uses the DCT-scaled screen-fit frame. This is intentional after the perf pass.
 * **Remaining perf work:** libjpeg-turbo (or `jpeg-decoder`'s NEON feature), parallel ICC
@@ -353,6 +355,7 @@ shared as `Arc<DecodedFrame>` through the CPU cache.
 | 3a | notify + reconciliation sweep | not started |
 | 3a | Virtualized thumbnail grid | not started |
 | 3b | 128 MB WebP thumbnail packs + compaction | not started |
+| 3b | PNG/GIF/WebP/BMP/TIFF decoding | done |
 | 3b | HEIC/AVIF/RAW decoders | not started |
 | 3b | macOS Photos (PhotoKit, read-only source) | not started |
 | – | Display P3 output | not started |

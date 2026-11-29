@@ -7,14 +7,12 @@ use std::sync::atomic::AtomicBool;
 
 use jpeg_decoder::{Decoder, PixelFormat};
 
-use super::{DecodedFrame, FormatDecoder, Probe};
+use super::{check_size, DecodedFrame, FormatDecoder, Probe, MAX_DECODE_PIXELS};
 use crate::error::{check_cancelled, PicaError, Result};
 use crate::fit::DecodeTarget;
 use crate::image_buf::ImageBuf;
 use crate::metadata::read_exif;
 
-/// Largest frame that will be allocated.
-const MAX_DECODE_PIXELS: u64 = 120_000_000;
 /// Largest stored image that will be touched at all: progressive JPEG needs
 /// coefficient buffers for every pixel even when scaled (ADR-0003).
 const MAX_SOURCE_PIXELS: u64 = 250_000_000;
@@ -166,16 +164,6 @@ fn decode_file(path: &Path, target: DecodeTarget, cancel: &AtomicBool) -> Result
         source_width,
         source_height,
     )
-}
-
-fn check_size(width: u32, height: u32, limit: u64) -> Result<()> {
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels > limit {
-        return Err(PicaError::Invalid(format!(
-            "refusing to decode {width}x{height} ({pixels} px, limit {limit})"
-        )));
-    }
-    Ok(())
 }
 
 /// Cheap header-only dimensions of the main image, used to keep preview
