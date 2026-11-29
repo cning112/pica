@@ -13,6 +13,7 @@ mod failures;
 mod gallery;
 mod gpu;
 mod prefetch;
+mod scan;
 mod selftest;
 mod view;
 

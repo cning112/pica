@@ -1,20 +1,23 @@
-//! Folder scanning and indexed navigation.
+//! The open photos and the cursor among them.
 //!
 //! Phase 1 works directly on directories: no import step, no database. The
 //! gallery is just a sorted list of supported paths plus a cursor.
 
 use std::cmp::Ordering;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use pica_core::protect::is_photo_library;
 use pica_core::DecoderRegistry;
 
 use crate::prefetch::{self, Heading};
+use crate::scan::{self, Limits, Skipped};
 
 #[derive(Debug, Default)]
 pub struct Gallery {
     paths: Vec<PathBuf>,
+    /// The folder the photos were found under.
+    root: PathBuf,
     index: usize,
     /// Direction of the last move, which steers prefetching.
     heading: Heading,
@@ -25,39 +28,64 @@ impl Gallery {
         Self::default()
     }
 
-    /// Loads a directory, or the directory containing `path`, selecting the
-    /// requested file when one is given.
-    pub fn load_from(&mut self, path: &Path, registry: &DecoderRegistry) -> Result<()> {
+    /// Loads every photo under a directory, or those beside a file with that
+    /// file selected, and reports what could not be shown. The gallery is
+    /// unchanged on failure.
+    pub fn load_from(&mut self, path: &Path, registry: &DecoderRegistry) -> Result<Skipped> {
         // Make relative paths absolute without resolving symlinks: a bare
         // `a.jpg` has an empty parent, and a symlink should be browsed in the
         // directory containing the link rather than its target.
         let path = std::path::absolute(path)
             .with_context(|| format!("could not resolve {}", path.display()))?;
-        let (dir, selected) = if path.is_dir() {
-            (path, None)
-        } else {
+        let (dir, selected, limits) = if path.is_dir() {
+            if is_photo_library(&path) {
+                bail!(
+                    "Pica can’t open photo libraries yet. Export the pictures you \
+                     want to a folder and open that."
+                );
+            }
+            (path, None, Limits::TREE)
+        } else if path.is_file() {
             let parent = path
                 .parent()
                 .map(Path::to_path_buf)
                 .context("path has no parent directory")?;
-            (parent, Some(path))
+            (parent, Some(path), Limits::FOLDER)
+        } else {
+            bail!("{} does not exist", path.display());
         };
 
-        let mut paths = scan_directory(&dir, registry)?;
-        if paths.is_empty() {
-            bail!("no supported images in {}", dir.display());
+        let found = scan::scan(&dir, registry, limits)
+            .with_context(|| format!("could not read {}", dir.display()))?;
+        if found.photos.is_empty() {
+            let mut message = format!("No photos to show in {}.", name_of(&dir));
+            if let Some(summary) = found.skipped.summary() {
+                message = format!("{message} {summary}");
+            }
+            bail!(message);
         }
-        paths.sort_by(|a, b| natural_path_cmp(a, b));
 
         let index = selected
             .as_ref()
-            .and_then(|selected| paths.iter().position(|candidate| candidate == selected))
+            .and_then(|selected| found.photos.iter().position(|photo| photo == selected))
             .unwrap_or(0);
 
-        self.paths = paths;
+        self.paths = found.photos;
+        self.root = dir;
         self.index = index;
         self.heading = Heading::Forward;
-        Ok(())
+        Ok(found.skipped)
+    }
+
+    /// The current photo's path below the opened folder.
+    pub fn current_name(&self) -> Option<String> {
+        let path = self.current()?;
+        Some(
+            path.strip_prefix(&self.root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 
     pub fn len(&self) -> usize {
@@ -142,53 +170,14 @@ impl Gallery {
     }
 }
 
-/// Lists supported, non-hidden files directly inside `dir` (not recursive).
-pub fn scan_directory(dir: &Path, registry: &DecoderRegistry) -> Result<Vec<PathBuf>> {
-    let entries =
-        fs::read_dir(dir).with_context(|| format!("could not read directory {}", dir.display()))?;
-
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::warn!(%error, "skipping unreadable directory entry");
-                continue;
-            }
-        };
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.') {
-            continue;
-        }
-        // `file_type()` does not follow symlinks; photo libraries sometimes
-        // link files, so resolve through `is_file()`.
-        if !path.is_file() {
-            continue;
-        }
-        if registry.supports(&path) {
-            paths.push(path);
-        }
-    }
-
-    paths.sort_by(|a, b| natural_path_cmp(a, b));
-    Ok(paths)
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Case-insensitive natural ordering: `IMG_2` sorts before `IMG_10`.
-pub fn natural_path_cmp(a: &Path, b: &Path) -> Ordering {
-    let a = a
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let b = b
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    natural_cmp(&a, &b)
-}
-
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut a_chars = a.chars().flat_map(char::to_lowercase).peekable();
     let mut b_chars = b.chars().flat_map(char::to_lowercase).peekable();
@@ -237,6 +226,7 @@ fn take_number(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn natural_sort_orders_numbers_numerically() {
@@ -254,24 +244,6 @@ mod tests {
         assert_eq!(natural_cmp("a2", "a10"), Ordering::Less);
         assert_eq!(natural_cmp("2", "10"), Ordering::Less);
         assert_eq!(natural_cmp("A", "a"), Ordering::Equal);
-    }
-
-    #[test]
-    fn scans_supported_files_only() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.jpg"), b"x").unwrap();
-        fs::write(dir.path().join("b.txt"), b"x").unwrap();
-        fs::write(dir.path().join(".hidden.jpg"), b"x").unwrap();
-        fs::write(dir.path().join("c.JPEG"), b"x").unwrap();
-        fs::create_dir(dir.path().join("nested")).unwrap();
-
-        let registry = DecoderRegistry::new_default();
-        let paths = scan_directory(dir.path(), &registry).unwrap();
-        let names: Vec<_> = paths
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["a.jpg", "c.JPEG"]);
     }
 
     #[test]
@@ -340,6 +312,49 @@ mod tests {
         gallery.load_from(&link, &registry).unwrap();
         assert_eq!(gallery.len(), 1);
         assert_eq!(gallery.current().unwrap(), link);
+    }
+
+    #[test]
+    fn a_folder_includes_subfolders_and_a_file_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("trip")).unwrap();
+        for name in ["a.jpg", "trip/b.jpg"] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+
+        gallery.load_from(dir.path(), &registry).unwrap();
+        assert_eq!(gallery.len(), 2);
+        gallery.next();
+        assert_eq!(
+            gallery.current_name().unwrap().replace('\\', "/"),
+            "trip/b.jpg"
+        );
+
+        gallery
+            .load_from(&dir.path().join("a.jpg"), &registry)
+            .unwrap();
+        assert_eq!(gallery.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_result_says_why_and_keeps_the_old_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), b"x").unwrap();
+        let phone = tempfile::tempdir().unwrap();
+        fs::write(phone.path().join("IMG_1.heic"), b"x").unwrap();
+        let registry = DecoderRegistry::new_default();
+        let mut gallery = Gallery::empty();
+        gallery.load_from(dir.path(), &registry).unwrap();
+
+        let error = gallery.load_from(phone.path(), &registry).unwrap_err();
+
+        assert!(
+            error.to_string().ends_with("Skipped 1 HEIC file."),
+            "{error}"
+        );
+        assert_eq!(gallery.len(), 1);
     }
 
     #[test]

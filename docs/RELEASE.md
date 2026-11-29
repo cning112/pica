@@ -9,8 +9,8 @@ Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless no
 | # | I can… | 1.0 | Status | Today |
 |---|---|---|---|---|
 | **Open** | | | | |
-| O1 | open a folder that holds its photos in subfolders | 1.0 | fail | only files directly inside are listed |
-| O2 | learn why nothing, or not everything, is shown | 1.0 | fail | HEIC and RAW are skipped silently |
+| O1 | open a folder that holds its photos in subfolders | 1.0 | unverified | covered by tests; not yet tried in the window |
+| O2 | learn why nothing, or not everything, is shown | 1.0 | unverified | covered by tests; not yet tried in the window |
 | O3 | choose a folder or photo without a terminal | 1.0 | missing | drag-and-drop only |
 | O4 | open a photo from Finder with "Open With" | 1.0 | missing | `winit` 0.30 delivers no open-file event |
 | O5 | view HEIC photos | decide | missing | |

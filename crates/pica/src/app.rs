@@ -122,6 +122,8 @@ pub struct PicaApp {
     expected_viewport: (u32, u32),
     exports: Exports,
     failures: Failures,
+    /// Why nothing is open, shown until something is.
+    empty_notice: Option<String>,
 }
 
 impl PicaApp {
@@ -132,13 +134,17 @@ impl PicaApp {
         let registry = Arc::new(DecoderRegistry::new_default());
         let mut gallery = Gallery::empty();
         let mut status = None;
+        let mut empty_notice = None;
         if let Some(path) = &initial_path {
-            if let Err(error) = gallery.load_from(path, &registry) {
-                status = Some(Status {
-                    text: format!("Could not open {}: {error:#}", path.display()),
-                    created: Instant::now(),
-                    error: true,
-                });
+            match gallery.load_from(path, &registry) {
+                Ok(skipped) => {
+                    status = skipped.summary().map(|text| Status {
+                        text,
+                        created: Instant::now(),
+                        error: false,
+                    });
+                }
+                Err(error) => empty_notice = Some(format!("{error:#}")),
             }
         }
 
@@ -188,6 +194,7 @@ impl PicaApp {
             expected_viewport: (1, 1),
             exports: Exports::default(),
             failures: Failures::default(),
+            empty_notice,
         }
     }
 
@@ -269,7 +276,8 @@ impl PicaApp {
     fn set_gallery(&mut self, path: &Path) {
         self.persist_edits_now();
         match self.gallery.load_from(path, &self.registry) {
-            Ok(()) => {
+            Ok(skipped) => {
+                self.empty_notice = None;
                 if let Some(decode) = &self.decode {
                     decode.cancel_all();
                 }
@@ -282,16 +290,21 @@ impl PicaApp {
                 self.ensure_display();
                 self.update_window_title();
                 self.request_prefetch();
-                self.set_status(format!(
-                    "Opened {} image{}",
-                    self.gallery.len(),
-                    if self.gallery.len() == 1 { "" } else { "s" }
-                ));
+                let count = self.gallery.len();
+                let mut status =
+                    format!("Opened {count} photo{}.", if count == 1 { "" } else { "s" });
+                if let Some(summary) = skipped.summary() {
+                    status = format!("{status} {summary}");
+                }
+                self.set_status(status);
                 self.request_redraw();
             }
-            Err(error) => {
-                self.show_error(format!("Could not open {}: {error:#}", path.display()));
+            // Whatever was open stays open.
+            Err(error) if self.gallery.is_empty() => {
+                self.empty_notice = Some(format!("{error:#}"));
+                self.request_redraw();
             }
+            Err(error) => self.show_error(format!("{error:#}")),
         }
     }
 
@@ -884,10 +897,8 @@ impl PicaApp {
 
         let title = self
             .gallery
-            .current()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "No image".to_string());
+            .current_name()
+            .unwrap_or_else(|| "No photo".to_string());
 
         egui::Area::new(area_id("pica-titlebar")).fade_in(false)
             .fixed_pos(Pos2::ZERO)
@@ -961,6 +972,15 @@ impl PicaApp {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("Pica").size(46.0).strong().color(ACCENT));
                         ui.add_space(10.0);
+                        if let Some(notice) = &self.empty_notice {
+                            ui.set_max_width((screen.width() - 80.0).min(560.0));
+                            ui.label(
+                                RichText::new(notice)
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(255, 128, 118)),
+                            );
+                            ui.add_space(10.0);
+                        }
                         ui.label(RichText::new("Drop a folder or an image here").size(17.0));
                         ui.add_space(6.0);
                         ui.label(
