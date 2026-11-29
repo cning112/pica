@@ -1,0 +1,40 @@
+# Release checklist
+
+What someone must be able to do before Pica is called production ready
+([ADR-0010](adr/0010-release-bar-is-user-journeys.md)). **1.0** marks the journeys proposed
+as required; **decide** marks those whose scope is open.
+
+Status: **pass** (tried), **fail**, **missing**, **unverified**. macOS unless noted.
+
+| # | I can… | 1.0 | Status | Today |
+|---|---|---|---|---|
+| **Open** | | | | |
+| O1 | open a folder that holds its photos in subfolders | 1.0 | fail | only files directly inside are listed |
+| O2 | learn why nothing, or not everything, is shown | 1.0 | fail | HEIC and RAW are skipped silently |
+| O3 | choose a folder or photo without a terminal | 1.0 | missing | drag-and-drop only |
+| O4 | open a photo from Finder with "Open With" | 1.0 | missing | `winit` 0.30 delivers no open-file event |
+| O5 | view HEIC photos | decide | missing | |
+| O6 | view my Apple Photos library | decide | missing | design notes in `HANDOFF.md` |
+| **Browse** | | | | |
+| B1 | step through photos without waiting | 1.0 | pass | except held-key Display P3 photos |
+| B2 | see added and removed files without reopening | 1.0 | fail | |
+| B3 | move a photo to the Trash, or reveal it in Finder | 1.0 | missing | |
+| B4 | see a photo's date, camera and size | decide | missing | |
+| B5 | browse thumbnails | decide | missing | |
+| **View** | | | | |
+| V1 | see the photo without panels over it | 1.0 | fail | panels and developer readouts are permanent |
+| V2 | use full screen, and leave it with Esc | 1.0 | fail | Esc quits; macOS takes F11 |
+| V3 | resize and maximise the window | 1.0 | unverified | likely impossible to resize on Windows and Linux |
+| V4 | see very large photos at 1:1 | 1.0 | fail | downscaled above 8192 px |
+| **Edit and export** | | | | |
+| E1 | trust that Pica never damages a file it did not create | 1.0 | fail | overwrites unreadable sidecars; writes inside photo libraries |
+| E2 | export an edited copy | 1.0 | unverified | covered by tests; button and shortcut not tried |
+| E3 | crop | decide | missing | everything but the handles exists |
+| E4 | undo an adjustment | 1.0 | missing | "reset" only |
+| **When something goes wrong** | | | | |
+| F1 | see which photo failed, on that photo and nowhere else | 1.0 | fail | a neighbour's error covers a good photo |
+| F2 | find out why Pica did not start or crashed | 1.0 | fail | no log file; failed startup exits with success |
+| F3 | keep using Pica after the GPU is reset | 1.0 | unverified | device loss is not handled |
+| **Install** | | | | |
+| I1 | download Pica and double-click it | 1.0 | missing | build from source only |
+| I2 | run it without security warnings | 1.0 | missing | needs an Apple developer certificate |
